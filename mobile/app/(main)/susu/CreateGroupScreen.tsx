@@ -6,6 +6,8 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { createSusuGroup } from '../../../src/api';
+import { durationLabel, money } from '../../../src/utils/susu';
+import { friendlyError } from '../../../src/utils/friendlyError';
 
 type CyclePeriod = 'weekly' | 'monthly';
 
@@ -16,10 +18,15 @@ export default function CreateGroupScreen() {
   const [amount, setAmount] = useState('');
   const [cyclePeriod, setCyclePeriod] = useState<CyclePeriod>('monthly');
   const [maxMembers, setMaxMembers] = useState('');
+  const [duration, setDuration] = useState('');
   const [loading, setLoading] = useState(false);
 
+  const nAmount = parseFloat(amount);
+  const nDuration = parseInt(duration, 10);
+  const showSummary = nAmount > 0 && nDuration > 0;
+
   const handleCreate = async () => {
-    if (!name.trim() || !amount || !maxMembers) {
+    if (!name.trim() || !amount || !maxMembers || !duration) {
       Alert.alert('Validation', 'Please fill in all fields.');
       return;
     }
@@ -35,6 +42,12 @@ export default function CreateGroupScreen() {
       Alert.alert('Validation', 'Max members must be between 2 and 50.');
       return;
     }
+    const parsedDuration = parseInt(duration, 10);
+    const maxDuration = cyclePeriod === 'monthly' ? 36 : 104;
+    if (isNaN(parsedDuration) || parsedDuration < 1 || parsedDuration > maxDuration) {
+      Alert.alert('Validation', `Duration must be between 1 and ${maxDuration} ${cyclePeriod === 'monthly' ? 'months' : 'weeks'}.`);
+      return;
+    }
 
     try {
       setLoading(true);
@@ -43,13 +56,13 @@ export default function CreateGroupScreen() {
         contribution_amount: parsedAmount,
         cycle_period: cyclePeriod,
         max_members: parsedMax,
+        duration_cycles: parsedDuration,
       });
       Alert.alert('Success', 'Group created! Share the group with friends to fill positions.', [
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
-      const msg = e?.response?.data?.error ?? 'Failed to create group.';
-      Alert.alert('Error', msg);
+      Alert.alert('Error', friendlyError(e, 'Failed to create group.'));
     } finally {
       setLoading(false);
     }
@@ -117,10 +130,31 @@ export default function CreateGroupScreen() {
             keyboardType="number-pad"
           />
 
+          <Text style={styles.label}>How long will the susu last? ({cyclePeriod === 'monthly' ? 'months, 1 – 36' : 'weeks, 1 – 104'})</Text>
+          <TextInput
+            style={styles.input}
+            placeholder={cyclePeriod === 'monthly' ? 'e.g. 6' : 'e.g. 12'}
+            placeholderTextColor="#9ca3af"
+            value={duration}
+            onChangeText={setDuration}
+            keyboardType="number-pad"
+          />
+
+          {showSummary && (
+            <View style={styles.summaryBox}>
+              <Text style={styles.summaryTitle}>Each member saves {money(nAmount * nDuration)}</Text>
+              <Text style={styles.summaryText}>
+                {money(nAmount)} every {cyclePeriod === 'monthly' ? 'month' : 'week'} for {durationLabel(nDuration, cyclePeriod)}, starting when the group is full.
+                Members who pay every contribution request their savings back at the end.
+              </Text>
+            </View>
+          )}
+
           <View style={styles.infoBox}>
             <Ionicons name="information-circle-outline" size={18} color="#1D9E75" />
             <Text style={styles.infoText}>
-              You will be assigned position #1 as the group admin. The group opens for others to join once created.
+              You become the group admin: you approve who joins and approve members' payout requests before MySokoApp pays them.
+              A member who misses a contribution deadline (end of the {cyclePeriod === 'monthly' ? 'month' : 'week'} + 3 days) is in default and gets no payout.
             </Text>
           </View>
 
@@ -184,6 +218,9 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
   },
   infoText: { flex: 1, fontSize: 13, color: '#374151', lineHeight: 19 },
+  summaryBox: { backgroundColor: '#fff7ed', borderRadius: 12, padding: 14, marginTop: 16, borderWidth: 1, borderColor: '#FF800033' },
+  summaryTitle: { fontSize: 15, fontWeight: '700', color: '#c2410c' },
+  summaryText: { fontSize: 13, color: '#374151', lineHeight: 19, marginTop: 4 },
   createBtn: {
     backgroundColor: '#FF8000',
     borderRadius: 14,

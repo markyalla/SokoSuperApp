@@ -14,6 +14,7 @@ import (
 	"sokoapp/internal/audit"
 	"sokoapp/internal/db"
 	"sokoapp/internal/models"
+	"sokoapp/internal/sokosusu"
 	"sokoapp/internal/worker"
 	"sokoapp/internal/ws"
 	"strings"
@@ -103,6 +104,11 @@ func HandlePaystack(dbs *db.Manager, distributor worker.TaskDistributor, hub *ws
 			logPaymentUpdateOutcome(dbs, "delivery_order", ref, res.Error, res.RowsAffected)
 
 			createAndAssignDelivery(dbs, distributor, hub, order)
+
+		case strings.HasPrefix(ref, sokosusu.ReferencePrefix):
+			// SokoSusu contribution — idempotent; applies on-time/late/duplicate rules.
+			paidAt, _ := time.Parse(time.RFC3339, event.Data.PaidAt)
+			_ = sokosusu.MarkContributionPaid(dbs.Susu, dbs.Account, ref, event.Data.Amount, paidAt)
 
 		case strings.HasPrefix(ref, "SK-BANK-"):
 			// SokoBank top-up — handled separately

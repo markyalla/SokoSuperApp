@@ -178,8 +178,13 @@ func main() {
 	dbs.Susu.AutoMigrate(
 		&models.SusuGroup{}, &models.SusuMember{},
 		&models.SusuContribution{}, &models.SusuPayout{},
-		&models.SusuJoinRequest{},
+		&models.SusuJoinRequest{}, &models.SusuPayoutRequest{},
 	)
+	// One paid contribution per member per cycle, enforced by the database too.
+	if err := dbs.Susu.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_susu_paid_cycle
+		ON susu_contributions (group_id, user_id, cycle_number) WHERE status = 'paid'`).Error; err != nil {
+		log.Printf("Warning: could not create susu paid-cycle index: %v", err)
+	}
 
 	// sokoindex migration
 	dbs.SokoIndex.AutoMigrate(
@@ -265,6 +270,7 @@ func main() {
 	// Flags (does not touch) shopper orders stuck in payment_pending for
 	// over 20 minutes — surfaced on the Audit Log page for a human to check.
 	worker.StartStuckOrderWatcher(dbs.Shopper, dbs.Account)
+	sokosusu.StartSweeper(dbs.Susu, dbs.Account)
 
 	// WebSocket hub — manages all live mobile connections
 	hub := ws.NewHub()
@@ -511,17 +517,28 @@ func main() {
 		susuGroup := v1.Group("/susu")
 		susuGroup.Use(middleware.JWTAuthMiddleware())
 		{
+			kyc := middleware.RequireApprovedKYC(dbs.Account)
+			susuGroup.GET("/me", sokosusu.GetMySusu(dbs.Susu, dbs.Account))
 			susuGroup.GET("/groups", sokosusu.ListGroups(dbs.Susu))
 			susuGroup.GET("/groups/discover", sokosusu.DiscoverGroups(dbs.Susu))
-			susuGroup.POST("/groups", sokosusu.CreateGroup(dbs.Susu))
-			susuGroup.GET("/groups/:id", sokosusu.GetGroup(dbs.Susu))
-			susuGroup.POST("/groups/:id/join", middleware.RequireApprovedKYC(dbs.Account), sokosusu.RequestToJoin(dbs.Susu))
-			susuGroup.GET("/groups/:id/join-requests", sokosusu.ListJoinRequests(dbs.Susu))
+			susuGroup.POST("/groups", sokosusu.CreateGroup(dbs.Susu)) // KYC is required to join and to pay, not to set up
+			susuGroup.GET("/groups/:id", sokosusu.GetGroup(dbs.Susu, dbs.Account))
+			susuGroup.POST("/groups/:id/start", sokosusu.StartGroupNow(dbs.Susu))
+			susuGroup.POST("/groups/:id/join", kyc, sokosusu.RequestToJoin(dbs.Susu))
+			susuGroup.GET("/groups/:id/join-requests", sokosusu.ListJoinRequests(dbs.Susu, dbs.Account))
 			susuGroup.POST("/groups/:id/join-requests/:requestId/approve", sokosusu.ApproveJoinRequest(dbs.Susu))
 			susuGroup.POST("/groups/:id/join-requests/:requestId/reject", sokosusu.RejectJoinRequest(dbs.Susu))
-			susuGroup.POST("/groups/:id/contribute", sokosusu.Contribute(dbs.Susu))
+			// Contributions are paid through Paystack (SK-SUSU- references).
+			susuGroup.POST("/groups/:id/contribute", sokosusu.ContributeRemoved())
+			susuGroup.POST("/groups/:id/contributions/initialize", kyc, sokosusu.InitializeContribution(dbs.Susu, dbs.Account))
+			susuGroup.GET("/contributions/verify", sokosusu.VerifyContribution(dbs.Susu, dbs.Account))
 			susuGroup.GET("/groups/:id/contributions", sokosusu.ListContributions(dbs.Susu))
 			susuGroup.GET("/groups/:id/payouts", sokosusu.ListPayouts(dbs.Susu))
+			// End-of-term payouts: member requests → group admin → MySokoApp admin (SokoWeb).
+			susuGroup.POST("/groups/:id/payout-requests", sokosusu.RequestPayout(dbs.Susu, dbs.Account))
+			susuGroup.GET("/groups/:id/payout-requests", sokosusu.ListPayoutRequests(dbs.Susu, dbs.Account))
+			susuGroup.POST("/groups/:id/payout-requests/:requestId/approve", sokosusu.ApprovePayoutRequest(dbs.Susu))
+			susuGroup.POST("/groups/:id/payout-requests/:requestId/reject", sokosusu.RejectPayoutRequest(dbs.Susu))
 		}
 
 		// SokoIndex Routes (artisan marketplace)

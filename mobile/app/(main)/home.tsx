@@ -35,16 +35,15 @@ const APPS = [
     featureRoutes: ['/shopper', '/shopper/MyOrdersScreen', '/shopper/CartScreen', '/shopper/TrackOrderScreen'],
     btnColor: '#FF8000',
   },
-  // SokoSusu hidden from users for now — re-enable by uncommenting.
-  // {
-  //   key: 'susu', name: 'SokoSusu', route: '/susu',
-  //   icon: 'save-outline', image: require('../../assets/sokosusu.png'), color: '#FF8000', bg: '#FFFFFF',
-  //   subtitle: 'Group savings',
-  //   features: ['My susu groups', 'Create group', 'Discover groups', 'Contributions'],
-  //   featureIcons: ['people-outline', 'add-circle-outline', 'search-outline', 'cash-outline'],
-  //   featureRoutes: ['/susu', '/susu/CreateGroupScreen', '/susu/DiscoverScreen', '/susu'],
-  //   btnColor: '#FF8000',
-  // },
+  {
+    key: 'susu', name: 'SokoSusu', route: '/susu',
+    icon: 'save-outline', image: require('../../assets/sokosusu.png'), color: '#FF8000', bg: '#FFFFFF',
+    subtitle: 'Group savings',
+    features: ['My susu groups', 'My SokoSusu (savings & payouts)', 'Create group', 'Discover groups'],
+    featureIcons: ['people-outline', 'wallet-outline', 'add-circle-outline', 'search-outline'],
+    featureRoutes: ['/susu', '/susu/profile', '/susu/CreateGroupScreen', '/susu/DiscoverScreen'],
+    btnColor: '#FF8000',
+  },
   {
     key: 'sokoindex', name: 'SokoIndex', route: '/sokoindex',
     icon: 'hammer-outline', image: require('../../assets/sokoindex.png'), color: '#FF8000', bg: '#FFFFFF',

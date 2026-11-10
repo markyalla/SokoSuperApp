@@ -199,12 +199,13 @@ export const listMyGroups = () =>
 export const discoverGroups = () =>
   apiClient.get('/susu/groups/discover');
 
-export const createSusuGroup = (data: {
-  name: string;
-  contribution_amount: number;
-  cycle_period: string;
-  max_members: number;
-}) => apiClient.post('/susu/groups', data);
+export const createSusuGroup = (data: import('../types/susu').CreateGroupRequest) =>
+  apiClient.post('/susu/groups', data);
+
+export const getMySusu = () => apiClient.get<import('../types/susu').MySusuResponse>('/susu/me');
+
+export const startSusuGroup = (groupId: string) =>
+  apiClient.post(`/susu/groups/${groupId}/start`);
 
 export const getSusuGroup = (groupId: string) =>
   apiClient.get(`/susu/groups/${groupId}`);
@@ -221,17 +222,30 @@ export const approveJoinRequest = (groupId: string, requestId: string) =>
 export const rejectJoinRequest = (groupId: string, requestId: string) =>
   apiClient.post(`/susu/groups/${groupId}/join-requests/${requestId}/reject`);
 
-export const contributeToGroup = (groupId: string, cycleNumber: number, transactionId?: string) =>
-  apiClient.post(`/susu/groups/${groupId}/contribute`, {
-    cycle_number: cycleNumber,
-    ...(transactionId ? { transaction_id: transactionId } : {}),
-  });
+// Contributions are paid with Paystack: initialize → checkout WebView → verify.
+export const initializeSusuContribution = (groupId: string) =>
+  apiClient.post<import('../types/susu').InitializeContributionResponse>(
+    `/susu/groups/${groupId}/contributions/initialize`,
+  );
+
+export const verifySusuContribution = (reference: string) =>
+  apiClient.get<{ status: string; cycle_number?: number }>('/susu/contributions/verify', { params: { reference } });
 
 export const listGroupContributions = (groupId: string) =>
   apiClient.get(`/susu/groups/${groupId}/contributions`);
 
 export const listGroupPayouts = (groupId: string) =>
   apiClient.get(`/susu/groups/${groupId}/payouts`);
+
+// End-of-term payouts: member requests → group admin approves → MySokoApp pays.
+export const requestSusuPayout = (groupId: string, data: import('../types/susu').PayoutRequestInput) =>
+  apiClient.post(`/susu/groups/${groupId}/payout-requests`, data);
+
+export const approveSusuPayout = (groupId: string, requestId: string) =>
+  apiClient.post(`/susu/groups/${groupId}/payout-requests/${requestId}/approve`);
+
+export const rejectSusuPayout = (groupId: string, requestId: string, reason: string) =>
+  apiClient.post(`/susu/groups/${groupId}/payout-requests/${requestId}/reject`, { reason });
 
 // --- SOKOINDEX MODULE ---
 

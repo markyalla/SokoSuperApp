@@ -15,11 +15,7 @@ type CreateGroupRequest struct {
 	ContributionAmount float64 `json:"contribution_amount" binding:"required,gt=0"`
 	CyclePeriod        string  `json:"cycle_period" binding:"required,oneof=weekly monthly"`
 	MaxMembers         int     `json:"max_members" binding:"required,min=2,max=50"`
-}
-
-type ContributeRequest struct {
-	CycleNumber   int    `json:"cycle_number" binding:"required,min=1"`
-	TransactionID string `json:"transaction_id" binding:"omitempty,uuid"`
+	DurationCycles     int     `json:"duration_cycles" binding:"required,min=1,max=104"`
 }
 
 // CreateGroup creates a new susu group and adds the creator as admin member at position 1.
@@ -37,6 +33,10 @@ func CreateGroup(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid user id"})
 			return
 		}
+		if req.CyclePeriod == "monthly" && req.DurationCycles > 36 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "A monthly susu can last at most 36 months."})
+			return
+		}
 
 		group := models.SusuGroup{
 			ID:                 uuid.New(),
@@ -44,6 +44,8 @@ func CreateGroup(db *gorm.DB) gin.HandlerFunc {
 			ContributionAmount: req.ContributionAmount,
 			CyclePeriod:        req.CyclePeriod,
 			MaxMembers:         req.MaxMembers,
+			DurationCycles:     req.DurationCycles,
+			GraceDays:          models.SusuDefaultGraceDays,
 			Status:             "forming",
 		}
 
@@ -57,6 +59,7 @@ func CreateGroup(db *gorm.DB) gin.HandlerFunc {
 				JoinedAt: time.Now(),
 				IsAdmin:  true,
 				Position: 1,
+				Status:   models.SusuMemberActive,
 			}
 			return tx.Create(&member).Error
 		})
@@ -197,50 +200,6 @@ func DiscoverGroups(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
-// GetGroup returns details of a specific group including its members.
-// Only group members can access.
-func GetGroup(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		groupID, err := uuid.Parse(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid group id"})
-			return
-		}
-
-		userUUID, _ := uuid.Parse(c.GetString("user_id"))
-
-		var membership models.SusuMember
-		if err := db.Where("group_id = ? AND user_id = ?", groupID, userUUID).First(&membership).Error; err != nil {
-			c.JSON(http.StatusForbidden, gin.H{"error": "not a member of this group"})
-			return
-		}
-
-		var group models.SusuGroup
-		if err := db.First(&group, "id = ?", groupID).Error; err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "group not found"})
-			return
-		}
-
-		var members []models.SusuMember
-		db.Where("group_id = ?", groupID).Order("position asc").Find(&members)
-
-		var memberCount int64
-		db.Model(&models.SusuMember{}).Where("group_id = ?", groupID).Count(&memberCount)
-
-		var pendingRequestCount int64
-		db.Model(&models.SusuJoinRequest{}).Where("group_id = ? AND status = ?", groupID, "pending").Count(&pendingRequestCount)
-
-		c.JSON(http.StatusOK, gin.H{
-			"group":                 group,
-			"members":               members,
-			"member_count":          memberCount,
-			"my_position":           membership.Position,
-			"is_admin":              membership.IsAdmin,
-			"pending_request_count": pendingRequestCount,
-		})
-	}
-}
-
 // RequestToJoin submits a join request for a forming group; the admin must approve it.
 func RequestToJoin(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -302,33 +261,6 @@ func RequestToJoin(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
-// ListJoinRequests returns all pending join requests for a group (admin only).
-func ListJoinRequests(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		groupID, err := uuid.Parse(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid group id"})
-			return
-		}
-
-		userUUID, _ := uuid.Parse(c.GetString("user_id"))
-
-		var adminMembership models.SusuMember
-		if err := db.Where("group_id = ? AND user_id = ? AND is_admin = ?", groupID, userUUID, true).First(&adminMembership).Error; err != nil {
-			c.JSON(http.StatusForbidden, gin.H{"error": "only the group admin can view join requests"})
-			return
-		}
-
-		var requests []models.SusuJoinRequest
-		if err := db.Where("group_id = ? AND status = ?", groupID, "pending").Order("created_at asc").Find(&requests).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch join requests"})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{"requests": requests})
-	}
-}
-
 // ApproveJoinRequest approves a pending join request, creating the member record (admin only).
 func ApproveJoinRequest(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -383,6 +315,7 @@ func ApproveJoinRequest(db *gorm.DB) gin.HandlerFunc {
 			JoinedAt: time.Now(),
 			IsAdmin:  false,
 			Position: newPosition,
+			Status:   models.SusuMemberActive,
 		}
 
 		err = db.Transaction(func(tx *gorm.DB) error {
@@ -393,7 +326,8 @@ func ApproveJoinRequest(db *gorm.DB) gin.HandlerFunc {
 				return err
 			}
 			if group.MaxMembers > 0 && newPosition >= group.MaxMembers {
-				return tx.Model(&group).Update("status", "active").Error
+				// The group is full: the contribution clock starts now.
+				return startGroup(tx, &group, time.Now())
 			}
 			return nil
 		})
@@ -403,7 +337,7 @@ func ApproveJoinRequest(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"message": "request approved", "position": newPosition})
+		c.JSON(http.StatusOK, gin.H{"message": "request approved", "position": newPosition, "group_status": group.Status})
 	}
 }
 
@@ -445,67 +379,6 @@ func RejectJoinRequest(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
-// Contribute records a member's contribution for a given cycle.
-func Contribute(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		groupID, err := uuid.Parse(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid group id"})
-			return
-		}
-
-		userUUID, err := uuid.Parse(c.GetString("user_id"))
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid user id"})
-			return
-		}
-
-		var req ContributeRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-
-		var member models.SusuMember
-		if err := db.Where("group_id = ? AND user_id = ?", groupID, userUUID).First(&member).Error; err != nil {
-			c.JSON(http.StatusForbidden, gin.H{"error": "not a member of this group"})
-			return
-		}
-
-		var group models.SusuGroup
-		if err := db.First(&group, "id = ?", groupID).Error; err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "group not found"})
-			return
-		}
-
-		var dup models.SusuContribution
-		if err := db.Where("group_id = ? AND user_id = ? AND cycle_number = ?", groupID, userUUID, req.CycleNumber).First(&dup).Error; err == nil {
-			c.JSON(http.StatusConflict, gin.H{"error": "already contributed for this cycle"})
-			return
-		}
-
-		contribution := models.SusuContribution{
-			ID:          uuid.New(),
-			GroupID:     groupID,
-			UserID:      userUUID,
-			Amount:      group.ContributionAmount,
-			CycleNumber: req.CycleNumber,
-		}
-
-		if req.TransactionID != "" {
-			txID, _ := uuid.Parse(req.TransactionID)
-			contribution.TransactionID = txID
-		}
-
-		if err := db.Create(&contribution).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record contribution"})
-			return
-		}
-
-		c.JSON(http.StatusCreated, gin.H{"contribution": contribution})
-	}
-}
-
 // ListContributions returns all contributions for a group (members only).
 func ListContributions(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -524,7 +397,7 @@ func ListContributions(db *gorm.DB) gin.HandlerFunc {
 		}
 
 		var contributions []models.SusuContribution
-		if err := db.Where("group_id = ?", groupID).Order("cycle_number asc, created_at asc").Find(&contributions).Error; err != nil {
+		if err := db.Where("group_id = ? AND status = ?", groupID, models.SusuContributionPaid).Order("cycle_number asc, paid_at asc").Find(&contributions).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch contributions"})
 			return
 		}

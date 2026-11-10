@@ -1,83 +1,91 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, ScrollView, StatusBar, StyleSheet, TouchableOpacity, View } from 'react-native';
+import {
+  ActivityIndicator, Alert, Modal, Pressable, RefreshControl, ScrollView, StatusBar, StyleSheet, TouchableOpacity, View,
+} from 'react-native';
 import { Text } from '../../../src/components/Text';
+import { TextInput } from '../../../src/components/TextInput';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import {
   approveJoinRequest,
-  contributeToGroup,
+  approveSusuPayout,
   getSusuGroup,
-  listGroupContributions,
-  listGroupPayouts,
+  initializeSusuContribution,
   listJoinRequests,
   rejectJoinRequest,
+  rejectSusuPayout,
+  requestSusuPayout,
+  startSusuGroup,
+  verifySusuContribution,
 } from '../../../src/api';
-import { GroupDetailResponse, SusuContribution, SusuJoinRequest, SusuMember, SusuPayout } from '../../../src/types/susu';
+import type { GroupDetailResponse, PayoutRequest, PayoutRequestInput, SusuJoinRequest, SusuMember } from '../../../src/types/susu';
 import { friendlyError } from '../../../src/utils/friendlyError';
+import PaystackModal from '../../../src/components/PaystackModal';
+import PayoutRequestModal from '../../../src/components/susu/PayoutRequestModal';
+import { useAuthStore } from '../../../src/store/authStore';
+import {
+  PAYOUT_STATUS, cycleWord, durationLabel, money, payoutDestination, shortDate, standingMessage,
+} from '../../../src/utils/susu';
 
-type Tab = 'members' | 'contributions' | 'payouts' | 'requests';
+type Tab = 'members' | 'schedule' | 'payouts' | 'requests';
 
-const fmt = (n: any, decimals = 2) => (Number(n) || 0).toFixed(decimals);
+const TONE = {
+  info: { bg: '#eff6ff', fg: '#1d4ed8', icon: 'information-circle-outline' },
+  ok: { bg: '#ecfdf5', fg: '#047857', icon: 'checkmark-circle-outline' },
+  warn: { bg: '#fff7ed', fg: '#c2410c', icon: 'alarm-outline' },
+  bad: { bg: '#fef2f2', fg: '#b91c1c', icon: 'alert-circle-outline' },
+} as const;
 
 function initials(name?: string, fallback?: string) {
-  if (name && name.trim()) {
-    return name.trim().split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
-  }
+  if (name && name.trim()) return name.trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   return fallback?.slice(0, 2).toUpperCase() ?? '??';
 }
+const displayName = (m: SusuMember) => m.full_name?.trim() || `Member #${m.position}`;
 
-function displayName(m: SusuMember) {
-  return m.full_name?.trim() || `Member #${m.position}`;
+function memberChip(m: SusuMember): { text: string; color: string; bg: string } {
+  const st = m.standing;
+  if (st.status === 'defaulted') return { text: 'Defaulted', color: '#b91c1c', bg: '#fef2f2' };
+  if (st.contribute_state === 'all_paid') return { text: 'Paid in full', color: '#047857', bg: '#ecfdf5' };
+  if (st.contribute_state === 'payable') return { text: `Cycle ${st.next_cycle} due`, color: '#c2410c', bg: '#fff7ed' };
+  if (st.contribute_state === 'not_started') return { text: 'Waiting to start', color: '#6b7280', bg: '#f3f4f6' };
+  return { text: 'Up to date', color: '#047857', bg: '#ecfdf5' };
 }
 
 export default function GroupDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { user } = useAuthStore() as any;
+  const myName: string = user?.user?.full_name || user?.full_name || '';
 
   const [detail, setDetail] = useState<GroupDetailResponse | null>(null);
-  const [contributions, setContributions] = useState<SusuContribution[]>([]);
-  const [payouts, setPayouts] = useState<SusuPayout[]>([]);
   const [joinRequests, setJoinRequests] = useState<SusuJoinRequest[]>([]);
   const [tab, setTab] = useState<Tab>('members');
   const [loading, setLoading] = useState(true);
-  const [contributing, setContributing] = useState(false);
-  const [handlingRequestId, setHandlingRequestId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  // Paystack checkout
+  const [checkout, setCheckout] = useState<{ url: string; reference: string; cycle: number } | null>(null);
+  const [verifying, setVerifying] = useState(false);
+
+  // Payout request form + rejection reason
+  const [payoutOpen, setPayoutOpen] = useState(false);
+  const [payoutError, setPayoutError] = useState('');
+  const [rejecting, setRejecting] = useState<PayoutRequest | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
 
   const fetchDetail = useCallback(async () => {
     if (!id) return;
     try {
-      const [detailResult, contribResult, payoutResult] = await Promise.allSettled([
-        getSusuGroup(id),
-        listGroupContributions(id),
-        listGroupPayouts(id),
-      ]);
-
-      if (detailResult.status === 'rejected') {
-        const msg = (detailResult.reason as any)?.response?.data?.error ?? 'Failed to load group details.';
-        Alert.alert('Error', msg);
-        return;
-      }
-
-      const raw = detailResult.value.data;
-      const parsed: GroupDetailResponse = raw?.group ? raw : raw?.data ?? raw;
-      setDetail(parsed);
-
-      if (contribResult.status === 'fulfilled') {
-        const cd = contribResult.value.data;
-        setContributions(cd?.contributions ?? (Array.isArray(cd) ? cd : []));
-      }
-
-      if (payoutResult.status === 'fulfilled') {
-        const pd = payoutResult.value.data;
-        setPayouts(pd?.payouts ?? (Array.isArray(pd) ? pd : []));
-      }
+      const res = await getSusuGroup(id);
+      setDetail(res.data);
     } catch (e: any) {
-      const msg = e?.response?.data?.error ?? 'Failed to load group details.';
-      Alert.alert('Error', msg);
+      Alert.alert('Error', friendlyError(e, 'Failed to load group details.'));
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [id]);
 
@@ -87,95 +95,163 @@ export default function GroupDetailScreen() {
       const res = await listJoinRequests(id);
       setJoinRequests(res.data?.requests ?? []);
     } catch {
-      // Non-admins receive 403 — silently ignore
+      // Non-admins receive 403
     }
   }, [id]);
 
   useEffect(() => { fetchDetail(); }, [fetchDetail]);
-
   useEffect(() => {
-    if (detail?.is_admin && detail.group.status === 'forming') {
-      fetchJoinRequests();
-    }
+    if (detail?.is_admin && detail.group.status === 'forming') fetchJoinRequests();
   }, [detail?.is_admin, detail?.group.status, fetchJoinRequests]);
 
-  const handleContribute = async () => {
-    if (!detail || !id) return;
-    const currentCycle = contributions.length > 0
-      ? Math.max(...contributions.map((c) => c.cycle_number))
-      : 1;
-
-    Alert.alert(
-      'Record Contribution',
-      `Contribute GH₵ ${fmt(detail.group.contribution_amount)} for cycle ${currentCycle}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Confirm',
-          onPress: async () => {
-            try {
-              setContributing(true);
-              await contributeToGroup(id, currentCycle);
-              fetchDetail();
-            } catch (e: any) {
-              const msg = e?.response?.data?.error ?? 'Failed to record contribution.';
-              Alert.alert('Error', msg);
-            } finally {
-              setContributing(false);
-            }
-          },
-        },
-      ],
-    );
+  // ---------- contributions (Paystack) ----------
+  const startContribution = async () => {
+    if (!id || !detail) return;
+    try {
+      setBusy('contribute');
+      const res = await initializeSusuContribution(id);
+      const { checkout_url, reference, cycle_number } = res.data;
+      if (!checkout_url) throw new Error('No payment link received.');
+      setCheckout({ url: checkout_url, reference, cycle: cycle_number });
+    } catch (e: any) {
+      Alert.alert('Cannot contribute', friendlyError(e, 'Could not start the payment.'));
+      fetchDetail();
+    } finally {
+      setBusy(null);
+    }
   };
 
-  const handleApprove = async (request: SusuJoinRequest) => {
-    if (!id) return;
-    Alert.alert(
-      'Approve Request',
-      `Allow this user to join the group?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Approve',
-          onPress: async () => {
-            try {
-              setHandlingRequestId(request.id);
-              const res = await approveJoinRequest(id, request.id);
-              const position = res.data?.position;
-              Alert.alert('Approved', `Member added at position #${position}.`);
-              fetchDetail();
-              fetchJoinRequests();
-            } catch (e: any) {
-              Alert.alert('Error', friendlyError(e, 'Failed to approve request.'));
-            } finally {
-              setHandlingRequestId(null);
-            }
-          },
-        },
-      ],
-    );
+  const finishContribution = async () => {
+    if (!checkout || verifying) return;
+    const { reference, cycle } = checkout;
+    setCheckout(null);
+    setVerifying(true);
+    try {
+      const res = await verifySusuContribution(reference);
+      const status = res.data.status;
+      if (status === 'paid') {
+        Alert.alert('Contribution received', `Your cycle ${cycle} contribution has been recorded. Thank you!`);
+      } else if (status === 'duplicate') {
+        Alert.alert('Already paid', 'This cycle was already paid, so this payment will be refunded by MySokoApp.');
+      } else if (status === 'failed') {
+        Alert.alert('Payment not completed', 'The payment did not go through. You have not been charged for it.');
+      } else {
+        Alert.alert('Confirming payment', 'We are still confirming your payment with Paystack. It will show here shortly.');
+      }
+    } catch (e: any) {
+      Alert.alert('Confirming payment', friendlyError(e, 'We could not confirm the payment yet. If you were charged it will show shortly.'));
+    } finally {
+      setVerifying(false);
+      fetchDetail();
+    }
   };
 
-  const handleReject = async (request: SusuJoinRequest) => {
+  // ---------- payouts ----------
+  const submitPayout = async (input: PayoutRequestInput) => {
     if (!id) return;
+    setPayoutError('');
+    try {
+      setBusy('payout');
+      await requestSusuPayout(id, input);
+      setPayoutOpen(false);
+      Alert.alert('Request sent', detail?.is_admin
+        ? 'Your request has gone to MySokoApp for review.'
+        : 'Your group admin will review it, then MySokoApp will pay you.');
+      fetchDetail();
+    } catch (e: any) {
+      setPayoutError(friendlyError(e, 'Could not submit your request.'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const approvePayout = (r: PayoutRequest) => {
+    if (!id) return;
+    Alert.alert('Approve payout', `Approve ${money(r.amount)} for ${r.full_name || 'this member'}? MySokoApp will then review and pay.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Approve',
+        onPress: async () => {
+          try {
+            setBusy(r.id);
+            await approveSusuPayout(id, r.id);
+            fetchDetail();
+          } catch (e: any) {
+            Alert.alert('Error', friendlyError(e, 'Could not approve.'));
+          } finally {
+            setBusy(null);
+          }
+        },
+      },
+    ]);
+  };
+
+  const confirmReject = async () => {
+    if (!id || !rejecting) return;
+    if (rejectReason.trim().length < 3) {
+      Alert.alert('Reason needed', 'Tell the member why the request was rejected.');
+      return;
+    }
+    try {
+      setBusy(rejecting.id);
+      await rejectSusuPayout(id, rejecting.id, rejectReason.trim());
+      setRejecting(null);
+      setRejectReason('');
+      fetchDetail();
+    } catch (e: any) {
+      Alert.alert('Error', friendlyError(e, 'Could not reject.'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // ---------- admin: join requests + start ----------
+  const handleJoin = (req: SusuJoinRequest, approve: boolean) => {
+    if (!id) return;
+    const who = req.full_name || 'this user';
+    Alert.alert(approve ? 'Approve request' : 'Reject request', approve ? `Add ${who} to the group?` : `Reject ${who}'s request?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: approve ? 'Approve' : 'Reject',
+        style: approve ? 'default' : 'destructive',
+        onPress: async () => {
+          try {
+            setBusy(req.id);
+            const res = approve ? await approveJoinRequest(id, req.id) : await rejectJoinRequest(id, req.id);
+            if (approve && res.data?.group_status === 'active') {
+              Alert.alert('Group is full', 'The susu has started. Members can now pay their first contribution.');
+            }
+            fetchDetail();
+            fetchJoinRequests();
+          } catch (e: any) {
+            Alert.alert('Error', friendlyError(e, 'Could not update the request.'));
+          } finally {
+            setBusy(null);
+          }
+        },
+      },
+    ]);
+  };
+
+  const startNow = () => {
+    if (!id || !detail) return;
+    const g = detail.group;
     Alert.alert(
-      'Reject Request',
-      `Reject this user's request to join?`,
+      'Start the susu now?',
+      `${detail.member_count} of ${g.max_members} members have joined. Starting now closes the group to new members and opens cycle 1. It will run for ${durationLabel(detail.cycles_total, g.cycle_period)}.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Reject',
-          style: 'destructive',
+          text: 'Start now',
           onPress: async () => {
             try {
-              setHandlingRequestId(request.id);
-              await rejectJoinRequest(id, request.id);
-              fetchJoinRequests();
+              setBusy('start');
+              await startSusuGroup(id);
+              fetchDetail();
             } catch (e: any) {
-              Alert.alert('Error', friendlyError(e, 'Failed to reject request.'));
+              Alert.alert('Error', friendlyError(e, 'Could not start the group.'));
             } finally {
-              setHandlingRequestId(null);
+              setBusy(null);
             }
           },
         },
@@ -186,34 +262,22 @@ export default function GroupDetailScreen() {
   if (loading) {
     return (
       <SafeAreaView style={styles.safe}>
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color="#FF8000" />
-        </View>
+        <View style={styles.center}><ActivityIndicator size="large" color="#FF8000" /></View>
       </SafeAreaView>
     );
   }
-
   if (!detail) return null;
-  const { group, members, member_count, my_position, is_admin, pending_request_count } = detail;
 
-  const currentCycle = contributions.length > 0
-    ? Math.max(...contributions.map((c) => c.cycle_number))
-    : 1;
-
-  const contributedThisCycle = new Set(
-    contributions.filter((c) => c.cycle_number === currentCycle).map((c) => c.user_id),
-  );
-
-  const cycleContributors = contributions.reduce<Record<number, number>>((acc, c) => {
-    acc[c.cycle_number] = (acc[c.cycle_number] ?? 0) + 1;
-    return acc;
-  }, {});
-
+  const { group, members, member_count, is_admin, pending_request_count, me, schedule, cycles_total } = detail;
+  const payoutRequests = detail.payout_requests ?? [];
+  const msg = standingMessage(me, group);
+  const tone = TONE[msg.tone];
+  const target = Number(group.contribution_amount) * cycles_total;
+  const paidCount = me.paid_cycles.length;
   const showRequestsTab = is_admin && group.status === 'forming';
-
-  const tabs: Tab[] = showRequestsTab
-    ? ['members', 'contributions', 'payouts', 'requests']
-    : ['members', 'contributions', 'payouts'];
+  const tabs: Tab[] = showRequestsTab ? ['members', 'schedule', 'payouts', 'requests'] : ['members', 'schedule', 'payouts'];
+  const pendingForAdmin = payoutRequests.filter((r) => r.status === 'pending_group_admin').length;
+  const now = Date.now();
 
   return (
     <SafeAreaView style={styles.safe} edges={['left', 'right']}>
@@ -232,139 +296,144 @@ export default function GroupDetailScreen() {
         )}
       </View>
 
-      <ScrollView showsVerticalScrollIndicator={false}>
-
-        {/* Stats card */}
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); fetchDetail(); }} tintColor="#FF8000" />}
+      >
+        {/* Group terms */}
         <View style={styles.statsCard}>
           <View style={styles.statItem}>
-            <Text style={styles.statValue}>GH₵ {fmt(group.contribution_amount)}</Text>
-            <Text style={styles.statLabel}>Per {group.cycle_period}</Text>
+            <Text style={styles.statValue}>{money(group.contribution_amount)}</Text>
+            <Text style={styles.statLabel}>Every {cycleWord(group.cycle_period)}</Text>
+          </View>
+          <View style={styles.statDivider} />
+          <View style={styles.statItem}>
+            <Text style={styles.statValue}>{durationLabel(cycles_total, group.cycle_period)}</Text>
+            <Text style={styles.statLabel}>Duration</Text>
           </View>
           <View style={styles.statDivider} />
           <View style={styles.statItem}>
             <Text style={styles.statValue}>{member_count}/{group.max_members}</Text>
             <Text style={styles.statLabel}>Members</Text>
           </View>
-          <View style={styles.statDivider} />
-          <View style={styles.statItem}>
-            <Text style={[styles.statValue, { textTransform: 'capitalize' }]}>{group.status}</Text>
-            <Text style={styles.statLabel}>Status</Text>
-          </View>
         </View>
 
-        {/* Admin info panel */}
-        {is_admin && (
+        <View style={styles.termCard}>
+          {group.status === 'forming' ? (
+            <>
+              <Text style={styles.termTitle}>Waiting for members</Text>
+              <Text style={styles.termText}>
+                The susu starts when all {group.max_members} places are filled, then runs for {durationLabel(cycles_total, group.cycle_period)}.
+                Each member saves {money(target)} in total and gets it back at the end.
+              </Text>
+              {is_admin && member_count >= 2 && (
+                <TouchableOpacity style={styles.outlineBtn} onPress={startNow} disabled={busy === 'start'}>
+                  {busy === 'start' ? <ActivityIndicator color="#FF8000" /> : <Text style={styles.outlineBtnText}>Start now with {member_count} members</Text>}
+                </TouchableOpacity>
+              )}
+            </>
+          ) : (
+            <>
+              <View style={styles.termRow}>
+                <Text style={styles.termLabel}>Started</Text><Text style={styles.termValue}>{shortDate(group.start_date)}</Text>
+              </View>
+              <View style={styles.termRow}>
+                <Text style={styles.termLabel}>Ends</Text><Text style={styles.termValue}>{shortDate(group.end_date)}</Text>
+              </View>
+              <View style={styles.termRow}>
+                <Text style={styles.termLabel}>Now</Text>
+                <Text style={styles.termValue}>
+                  {group.status === 'completed' || detail.current_cycle > cycles_total
+                    ? 'Contributions finished'
+                    : `Cycle ${detail.current_cycle} of ${cycles_total}`}
+                </Text>
+              </View>
+              <Text style={styles.termHint}>
+                Pay each {cycleWord(group.cycle_period)}'s contribution before the {cycleWord(group.cycle_period)} ends. You have {group.grace_days || 3} extra days after that; after them you are in default and won't receive a payout.
+              </Text>
+            </>
+          )}
+        </View>
+
+        {/* My standing */}
+        <View style={styles.myCard}>
+          <View style={styles.myTop}>
+            <View>
+              <Text style={styles.myLabel}>My savings</Text>
+              <Text style={styles.myValue}>{money(me.total_paid)}</Text>
+              <Text style={styles.mySub}>of {money(target)} · {paidCount}/{cycles_total} paid</Text>
+            </View>
+            {me.status === 'defaulted' && (
+              <View style={[styles.statusPill, { backgroundColor: '#fef2f2' }]}><Text style={{ color: '#b91c1c', fontWeight: '700', fontSize: 12 }}>Defaulted</Text></View>
+            )}
+          </View>
+          <View style={styles.progressBar}>
+            <View style={[styles.progressFill, { width: `${Math.min(100, (paidCount / Math.max(1, cycles_total)) * 100)}%` as any }, me.status === 'defaulted' && { backgroundColor: '#dc2626' }]} />
+          </View>
+          {!!msg.text && (
+            <View style={[styles.notice, { backgroundColor: tone.bg }]}>
+              <Ionicons name={tone.icon as any} size={18} color={tone.fg} />
+              <Text style={[styles.noticeText, { color: tone.fg }]}>{msg.text}</Text>
+            </View>
+          )}
+          {me.payout_state === 'eligible' && (
+            <TouchableOpacity style={styles.payoutBtn} onPress={() => { setPayoutError(''); setPayoutOpen(true); }}>
+              <Ionicons name="cash-outline" size={18} color="#fff" />
+              <Text style={styles.payoutBtnText}>Request payout of {money(me.total_paid)}</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {/* Admin overview */}
+        {is_admin && group.status !== 'forming' && (
           <View style={styles.adminPanel}>
             <View style={styles.adminPanelRow}>
               <Ionicons name="shield-checkmark-outline" size={16} color="#FF8000" />
-              <Text style={styles.adminPanelTitle}>Admin Overview</Text>
+              <Text style={styles.adminPanelTitle}>Admin overview</Text>
             </View>
             <View style={styles.adminStats}>
-              <View style={styles.adminStat}>
-                <Text style={styles.adminStatVal}>{member_count}</Text>
-                <Text style={styles.adminStatLabel}>Members</Text>
-              </View>
-              <View style={styles.adminStat}>
-                <Text style={styles.adminStatVal}>{contributedThisCycle.size}</Text>
-                <Text style={styles.adminStatLabel}>Paid Cycle {currentCycle}</Text>
-              </View>
-              <View style={styles.adminStat}>
-                <Text style={styles.adminStatVal}>{member_count - contributedThisCycle.size}</Text>
-                <Text style={styles.adminStatLabel}>Pending</Text>
-              </View>
-              <View style={styles.adminStat}>
-                <Text style={styles.adminStatVal}>
-                  GH₵ {fmt(contributedThisCycle.size * Number(group.contribution_amount || 0), 0)}
-                </Text>
-                <Text style={styles.adminStatLabel}>Collected</Text>
-              </View>
+              <View style={styles.adminStat}><Text style={styles.adminStatVal}>{money(detail.collected_total)}</Text><Text style={styles.adminStatLabel}>Collected</Text></View>
+              <View style={styles.adminStat}><Text style={styles.adminStatVal}>{detail.up_to_date_count}</Text><Text style={styles.adminStatLabel}>Up to date</Text></View>
+              <View style={styles.adminStat}><Text style={[styles.adminStatVal, detail.defaulted_count > 0 && { color: '#dc2626' }]}>{detail.defaulted_count}</Text><Text style={styles.adminStatLabel}>Defaulted</Text></View>
+              <View style={styles.adminStat}><Text style={styles.adminStatVal}>{pendingForAdmin}</Text><Text style={styles.adminStatLabel}>Payouts to approve</Text></View>
             </View>
-          </View>
-        )}
-
-        {/* Position banner (non-admin) */}
-        {!is_admin && (
-          <View style={styles.positionBanner}>
-            <Ionicons name="trophy-outline" size={18} color="#FF8000" />
-            <Text style={styles.positionText}>
-              Your payout position: <Text style={{ fontWeight: '700', color: '#FF8000' }}>#{my_position}</Text>
-            </Text>
           </View>
         )}
 
         {/* Tabs */}
         <View style={styles.tabs}>
-          {tabs.map((t) => (
-            <TouchableOpacity
-              key={t}
-              style={[styles.tab, tab === t && styles.tabActive]}
-              onPress={() => setTab(t)}
-            >
-              <View style={styles.tabInner}>
-                <Text style={[styles.tabText, tab === t && styles.tabTextActive]}>
-                  {t.charAt(0).toUpperCase() + t.slice(1)}
-                </Text>
-                {t === 'requests' && (pending_request_count ?? joinRequests.length) > 0 && (
-                  <View style={styles.tabBadge}>
-                    <Text style={styles.tabBadgeText}>
-                      {pending_request_count ?? joinRequests.length}
-                    </Text>
-                  </View>
-                )}
-              </View>
-            </TouchableOpacity>
-          ))}
+          {tabs.map((t) => {
+            const badge = t === 'requests' ? pending_request_count : t === 'payouts' && is_admin ? pendingForAdmin : 0;
+            return (
+              <TouchableOpacity key={t} style={[styles.tab, tab === t && styles.tabActive]} onPress={() => setTab(t)}>
+                <View style={styles.tabInner}>
+                  <Text style={[styles.tabText, tab === t && styles.tabTextActive]}>{t.charAt(0).toUpperCase() + t.slice(1)}</Text>
+                  {badge > 0 && <View style={styles.tabBadge}><Text style={styles.tabBadgeText}>{badge}</Text></View>}
+                </View>
+              </TouchableOpacity>
+            );
+          })}
         </View>
 
-        {/* Members tab */}
         {tab === 'members' && (
           <View style={styles.section}>
             {members.map((m) => {
-              const paid = contributedThisCycle.has(m.user_id);
+              const chip = memberChip(m);
               return (
-                <View key={m.user_id} style={styles.memberRow}>
-                  <View style={[styles.memberAvatar, m.is_admin && styles.memberAvatarAdmin]}>
-                    <Text style={[styles.memberAvatarText, m.is_admin && styles.memberAvatarTextAdmin]}>
-                      {initials(m.full_name, `#${m.position}`)}
-                    </Text>
+                <View key={m.user_id} style={styles.row}>
+                  <View style={[styles.avatar, m.is_admin && styles.avatarAdmin]}>
+                    <Text style={[styles.avatarText, m.is_admin && { color: '#FF8000' }]}>{initials(m.full_name, `#${m.position}`)}</Text>
                   </View>
-
                   <View style={{ flex: 1 }}>
-                    <View style={styles.memberNameRow}>
-                      <Text style={styles.memberName}>{displayName(m)}</Text>
-                      {m.is_admin && (
-                        <View style={styles.adminBadge}>
-                          <Text style={styles.adminBadgeText}>Admin</Text>
-                        </View>
-                      )}
+                    <View style={styles.nameRow}>
+                      <Text style={styles.rowTitle} numberOfLines={1}>{displayName(m)}</Text>
+                      {m.is_admin && <View style={styles.adminBadge}><Text style={styles.adminBadgeText}>Admin</Text></View>}
                     </View>
-
-                    {m.phone_number ? (
-                      <Text style={styles.memberDetail}>
-                        <Ionicons name="call-outline" size={11} color="#9ca3af" /> {m.phone_number}
-                      </Text>
-                    ) : null}
-
-                    {m.email ? (
-                      <Text style={styles.memberDetail}>
-                        <Ionicons name="mail-outline" size={11} color="#9ca3af" /> {m.email}
-                      </Text>
-                    ) : null}
-
-                    <Text style={styles.memberSub}>
-                      Position #{m.position} · Joined {new Date(m.joined_at).toLocaleDateString()}
-                    </Text>
+                    {!!m.phone_number && <Text style={styles.rowSub}>{m.phone_number}</Text>}
+                    <Text style={styles.rowSub}>Paid {m.standing.paid_cycles.length} of {cycles_total} · {money(m.standing.total_paid)}</Text>
                   </View>
-
-                  <View style={[styles.paidBadge, paid ? styles.paidBadgeYes : styles.paidBadgeNo]}>
-                    <Ionicons
-                      name={paid ? 'checkmark-circle' : 'time-outline'}
-                      size={13}
-                      color={paid ? '#1D9E75' : '#9ca3af'}
-                    />
-                    <Text style={[styles.paidBadgeText, paid ? styles.paidYesText : styles.paidNoText]}>
-                      {paid ? 'Paid' : 'Pending'}
-                    </Text>
+                  <View style={[styles.chip, { backgroundColor: chip.bg }]}>
+                    <Text style={[styles.chipText, { color: chip.color }]}>{chip.text}</Text>
                   </View>
                 </View>
               );
@@ -372,57 +441,28 @@ export default function GroupDetailScreen() {
           </View>
         )}
 
-        {/* Contributions tab */}
-        {tab === 'contributions' && (
+        {tab === 'schedule' && (
           <View style={styles.section}>
-            {contributions.length === 0 ? (
-              <Text style={styles.emptyTab}>No contributions yet.</Text>
+            {schedule.length === 0 ? (
+              <Text style={styles.empty}>The payment schedule appears once the group starts.</Text>
             ) : (
-              Object.entries(cycleContributors)
-                .sort(([a], [b]) => Number(b) - Number(a))
-                .map(([cycle, count]) => (
-                  <View key={cycle} style={styles.cycleRow}>
-                    <View style={styles.cycleIcon}>
-                      <Ionicons name="cash-outline" size={18} color="#1D9E75" />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.cycleName}>Cycle {cycle}</Text>
-                      <Text style={styles.cycleSub}>{count} of {member_count} members contributed</Text>
-                      <View style={styles.progressBar}>
-                        <View style={[styles.progressFill, { width: `${(count / member_count) * 100}%` as any }]} />
-                      </View>
-                    </View>
-                    <Text style={styles.cycleAmount}>
-                      GH₵ {fmt(Number(count) * Number(group.contribution_amount || 0))}
-                    </Text>
-                  </View>
-                ))
-            )}
-          </View>
-        )}
-
-        {/* Payouts tab */}
-        {tab === 'payouts' && (
-          <View style={styles.section}>
-            {payouts.length === 0 ? (
-              <Text style={styles.emptyTab}>No payouts yet.</Text>
-            ) : (
-              payouts.map((p) => {
-                const recipient = members.find((m) => m.user_id === p.user_id);
+              schedule.map((c) => {
+                const paid = me.paid_cycles.includes(c.cycle);
+                const late = me.late_cycles.includes(c.cycle);
+                const deadlinePassed = new Date(c.deadline_at).getTime() < now;
+                const open = new Date(c.opens_at).getTime() <= now;
+                let label = 'Upcoming'; let color = '#6b7280'; let icon = 'time-outline';
+                if (paid) { label = late ? 'Paid late' : 'Paid'; color = '#047857'; icon = 'checkmark-circle'; }
+                else if (deadlinePassed) { label = 'Missed'; color = '#b91c1c'; icon = 'close-circle'; }
+                else if (open) { label = 'Due now'; color = '#c2410c'; icon = 'alarm-outline'; }
                 return (
-                  <View key={p.id} style={styles.payoutRow}>
-                    <View style={styles.payoutIcon}>
-                      <Ionicons name="arrow-down-outline" size={18} color="#FF8000" />
-                    </View>
+                  <View key={c.cycle} style={styles.row}>
+                    <Ionicons name={icon as any} size={22} color={color} />
                     <View style={{ flex: 1 }}>
-                      <Text style={styles.payoutName}>
-                        {recipient ? displayName(recipient) : `Cycle ${p.cycle_number}`}
-                      </Text>
-                      <Text style={styles.payoutSub}>
-                        Cycle {p.cycle_number} · {new Date(p.payout_date).toLocaleDateString()}
-                      </Text>
+                      <Text style={styles.rowTitle}>Cycle {c.cycle} · {money(group.contribution_amount)}</Text>
+                      <Text style={styles.rowSub}>Due {shortDate(c.due_at)} · last day {shortDate(c.deadline_at)}</Text>
                     </View>
-                    <Text style={styles.payoutAmount}>GH₵ {fmt(p.amount)}</Text>
+                    <Text style={[styles.chipText, { color }]}>{label}</Text>
                   </View>
                 );
               })
@@ -430,277 +470,219 @@ export default function GroupDetailScreen() {
           </View>
         )}
 
-        {/* Requests tab (admin only, forming groups) */}
+        {tab === 'payouts' && (
+          <View style={styles.section}>
+            {payoutRequests.length === 0 ? (
+              <Text style={styles.empty}>
+                {is_admin ? 'No payout requests yet. Members can request their savings when the susu ends.' : 'You have not requested a payout yet.'}
+              </Text>
+            ) : (
+              payoutRequests.map((r) => {
+                const s = PAYOUT_STATUS[r.status];
+                const canDecide = is_admin && r.status === 'pending_group_admin';
+                return (
+                  <View key={r.id} style={styles.payoutCard}>
+                    <View style={styles.nameRow}>
+                      <Text style={[styles.rowTitle, { flex: 1 }]}>{r.full_name || 'Member'}</Text>
+                      <Text style={styles.payoutAmount}>{money(r.amount)}</Text>
+                    </View>
+                    <Text style={styles.rowSub}>{payoutDestination(r)} · {r.account_name}</Text>
+                    <Text style={styles.rowSub}>Requested {shortDate(r.created_at)}</Text>
+                    <Text style={[styles.payoutStatus, { color: s.color }]}>{s.label}</Text>
+                    {r.status === 'rejected' && !!r.rejection_reason && (
+                      <Text style={styles.rowSub}>Reason: {r.rejection_reason}</Text>
+                    )}
+                    {r.status === 'paid' && !!r.transfer_reference && (
+                      <Text style={styles.rowSub}>Paid {shortDate(r.paid_at)} · ref {r.transfer_reference}</Text>
+                    )}
+                    {canDecide && (
+                      <View style={styles.decideRow}>
+                        <TouchableOpacity style={[styles.decideBtn, styles.rejectBtn]} onPress={() => { setRejectReason(''); setRejecting(r); }} disabled={busy === r.id}>
+                          <Text style={{ color: '#dc2626', fontWeight: '700' }}>Reject</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity style={[styles.decideBtn, styles.approveBtn]} onPress={() => approvePayout(r)} disabled={busy === r.id}>
+                          {busy === r.id ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontWeight: '700' }}>Approve</Text>}
+                        </TouchableOpacity>
+                      </View>
+                    )}
+                  </View>
+                );
+              })
+            )}
+          </View>
+        )}
+
         {tab === 'requests' && (
           <View style={styles.section}>
             {joinRequests.length === 0 ? (
-              <View style={styles.emptyRequestsWrap}>
-                <Ionicons name="person-add-outline" size={40} color="#e5e7eb" />
-                <Text style={styles.emptyTab}>No pending join requests.</Text>
-              </View>
+              <Text style={styles.empty}>No pending join requests.</Text>
             ) : (
               joinRequests.map((req) => (
-                <View key={req.id} style={styles.requestRow}>
-                  <View style={styles.requestAvatar}>
-                    <Ionicons name="person-outline" size={20} color="#FF8000" />
-                  </View>
+                <View key={req.id} style={styles.row}>
+                  <View style={styles.avatarAdmin}><Ionicons name="person-outline" size={20} color="#FF8000" /></View>
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.requestUserId}>
-                      User {req.user_id.slice(0, 8).toUpperCase()}
-                    </Text>
-                    <Text style={styles.requestDate}>
-                      Requested {new Date(req.created_at).toLocaleDateString()}
-                    </Text>
+                    <Text style={styles.rowTitle}>{req.full_name || `User ${req.user_id.slice(0, 8).toUpperCase()}`}</Text>
+                    <Text style={styles.rowSub}>Requested {shortDate(req.created_at)}</Text>
                   </View>
-                  <View style={styles.requestActions}>
-                    <TouchableOpacity
-                      style={[styles.requestBtn, styles.rejectBtn]}
-                      onPress={() => handleReject(req)}
-                      disabled={handlingRequestId === req.id}
-                    >
-                      {handlingRequestId === req.id
-                        ? <ActivityIndicator size="small" color="#ef4444" />
-                        : <Ionicons name="close" size={16} color="#ef4444" />
-                      }
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={[styles.requestBtn, styles.approveBtn]}
-                      onPress={() => handleApprove(req)}
-                      disabled={handlingRequestId === req.id}
-                    >
-                      {handlingRequestId === req.id
-                        ? <ActivityIndicator size="small" color="#fff" />
-                        : <Ionicons name="checkmark" size={16} color="#fff" />
-                      }
-                    </TouchableOpacity>
-                  </View>
+                  <TouchableOpacity style={[styles.roundBtn, styles.rejectBtn]} onPress={() => handleJoin(req, false)} disabled={busy === req.id}>
+                    <Ionicons name="close" size={16} color="#ef4444" />
+                  </TouchableOpacity>
+                  <TouchableOpacity style={[styles.roundBtn, styles.approveBtn]} onPress={() => handleJoin(req, true)} disabled={busy === req.id}>
+                    {busy === req.id ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="checkmark" size={16} color="#fff" />}
+                  </TouchableOpacity>
                 </View>
               ))
             )}
           </View>
         )}
 
-        <View style={{ height: 100 }} />
+        <View style={{ height: 110 }} />
       </ScrollView>
 
-      {group.status !== 'completed' && tab !== 'requests' && (
+      {me.contribute_state === 'payable' && group.status === 'active' && (
         <TouchableOpacity
-          style={[styles.contributeBtn, contributing && { opacity: 0.7 }]}
-          onPress={handleContribute}
-          disabled={contributing}
+          style={[styles.contributeBtn, { bottom: insets.bottom + 16 }, (busy === 'contribute' || verifying) && { opacity: 0.7 }]}
+          onPress={startContribution}
+          disabled={busy === 'contribute' || verifying}
         >
-          {contributing
-            ? <ActivityIndicator color="#fff" />
-            : <Text style={styles.contributeBtnText}>
-                Contribute GH₵ {fmt(group.contribution_amount)}
-              </Text>
-          }
+          {busy === 'contribute' || verifying ? (
+            <ActivityIndicator color="#fff" />
+          ) : (
+            <>
+              <Text style={styles.contributeBtnText}>Contribute {money(group.contribution_amount)}</Text>
+              <Text style={styles.contributeBtnSub}>Cycle {me.next_cycle} · pay with Paystack</Text>
+            </>
+          )}
         </TouchableOpacity>
       )}
+
+      {checkout && (
+        <PaystackModal visible checkoutUrl={checkout.url} onClose={finishContribution} onDone={finishContribution} />
+      )}
+
+      <PayoutRequestModal
+        visible={payoutOpen}
+        amount={me.total_paid}
+        defaultName={myName}
+        submitting={busy === 'payout'}
+        error={payoutError}
+        onClose={() => setPayoutOpen(false)}
+        onSubmit={submitPayout}
+      />
+
+      <Modal visible={!!rejecting} transparent animationType="fade" onRequestClose={() => setRejecting(null)}>
+        <Pressable style={styles.dialogBackdrop} onPress={() => setRejecting(null)}>
+          <Pressable style={styles.dialog} onPress={() => {}}>
+            <Text style={styles.dialogTitle}>Reject payout request</Text>
+            <Text style={styles.rowSub}>The member will see this reason and can submit a new request.</Text>
+            <TextInput
+              style={styles.dialogInput}
+              value={rejectReason}
+              onChangeText={setRejectReason}
+              placeholder="e.g. Wrong account name"
+              placeholderTextColor="#9ca3af"
+              maxLength={300}
+              multiline
+            />
+            <View style={styles.decideRow}>
+              <TouchableOpacity style={[styles.decideBtn, { backgroundColor: '#f3f4f6' }]} onPress={() => setRejecting(null)}>
+                <Text style={{ fontWeight: '700', color: '#374151' }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.decideBtn, { backgroundColor: '#dc2626' }]} onPress={confirmReject} disabled={!!busy}>
+                {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontWeight: '700' }}>Reject</Text>}
+              </TouchableOpacity>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#fff' },
+  safe: { flex: 1, backgroundColor: '#f9fafb' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  header: {
-    backgroundColor: '#FF8000',
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    gap: 12,
-  },
+  header: { backgroundColor: '#FF8000', flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingBottom: 14, gap: 12 },
   backBtn: { padding: 4 },
   headerTitle: { flex: 1, color: '#fff', fontSize: 18, fontWeight: '700' },
-  adminHeaderBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#fff',
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
+  adminHeaderBadge: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 4 },
   adminHeaderBadgeText: { fontSize: 11, fontWeight: '700', color: '#FF8000' },
-  statsCard: {
-    margin: 16,
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 20,
-    flexDirection: 'row',
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOpacity: 0.06,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 2 },
-  },
+
+  statsCard: { margin: 16, marginBottom: 10, backgroundColor: '#fff', borderRadius: 16, padding: 16, flexDirection: 'row', elevation: 2, shadowColor: '#000', shadowOpacity: 0.06, shadowRadius: 6, shadowOffset: { width: 0, height: 2 } },
   statItem: { flex: 1, alignItems: 'center' },
-  statValue: { fontSize: 16, fontWeight: '700', color: '#111827' },
+  statValue: { fontSize: 15, fontWeight: '700', color: '#111827' },
   statLabel: { fontSize: 11, color: '#9ca3af', marginTop: 2 },
   statDivider: { width: 1, backgroundColor: '#f3f4f6' },
-  adminPanel: {
-    marginHorizontal: 16,
-    marginBottom: 16,
-    backgroundColor: '#fffbf7',
-    borderRadius: 14,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#FF800033',
-  },
+
+  termCard: { marginHorizontal: 16, marginBottom: 10, backgroundColor: '#fff', borderRadius: 14, padding: 14 },
+  termTitle: { fontSize: 15, fontWeight: '700', color: '#111827', marginBottom: 4 },
+  termText: { fontSize: 13, color: '#4b5563', lineHeight: 19 },
+  termRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 3 },
+  termLabel: { fontSize: 13, color: '#6b7280' },
+  termValue: { fontSize: 13, color: '#111827', fontWeight: '600' },
+  termHint: { fontSize: 12, color: '#6b7280', marginTop: 8, lineHeight: 17 },
+  outlineBtn: { marginTop: 12, borderWidth: 1.5, borderColor: '#FF8000', borderRadius: 12, paddingVertical: 11, alignItems: 'center' },
+  outlineBtnText: { color: '#FF8000', fontWeight: '700', fontSize: 14 },
+
+  myCard: { marginHorizontal: 16, marginBottom: 10, backgroundColor: '#fff', borderRadius: 16, padding: 16 },
+  myTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
+  myLabel: { fontSize: 12, color: '#6b7280', fontWeight: '600' },
+  myValue: { fontSize: 26, fontWeight: '800', color: '#111827', marginTop: 2 },
+  mySub: { fontSize: 12, color: '#6b7280', marginTop: 2 },
+  statusPill: { borderRadius: 10, paddingHorizontal: 10, paddingVertical: 4 },
+  progressBar: { height: 6, backgroundColor: '#f3f4f6', borderRadius: 3, overflow: 'hidden', marginTop: 12 },
+  progressFill: { height: 6, backgroundColor: '#16a34a', borderRadius: 3 },
+  notice: { flexDirection: 'row', gap: 8, borderRadius: 12, padding: 12, marginTop: 12, alignItems: 'flex-start' },
+  noticeText: { flex: 1, fontSize: 13, lineHeight: 19, fontWeight: '500' },
+  payoutBtn: { flexDirection: 'row', gap: 8, backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 14, alignItems: 'center', justifyContent: 'center', marginTop: 12 },
+  payoutBtnText: { color: '#fff', fontWeight: '700', fontSize: 15 },
+
+  adminPanel: { marginHorizontal: 16, marginBottom: 12, backgroundColor: '#fffbf7', borderRadius: 14, padding: 14, borderWidth: 1, borderColor: '#FF800033' },
   adminPanelRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 12 },
   adminPanelTitle: { fontSize: 13, fontWeight: '700', color: '#FF8000' },
   adminStats: { flexDirection: 'row', justifyContent: 'space-between' },
   adminStat: { alignItems: 'center', flex: 1 },
-  adminStatVal: { fontSize: 15, fontWeight: '700', color: '#111827' },
+  adminStatVal: { fontSize: 14, fontWeight: '700', color: '#111827' },
   adminStatLabel: { fontSize: 10, color: '#9ca3af', marginTop: 2, textAlign: 'center' },
-  positionBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginHorizontal: 16,
-    marginBottom: 16,
-    backgroundColor: '#fff7ed',
-    borderRadius: 10,
-    padding: 12,
-  },
-  positionText: { fontSize: 14, color: '#374151' },
-  tabs: {
-    flexDirection: 'row',
-    marginHorizontal: 16,
-    backgroundColor: '#f3f4f6',
-    borderRadius: 10,
-    padding: 4,
-    marginBottom: 16,
-  },
+
+  tabs: { flexDirection: 'row', marginHorizontal: 16, backgroundColor: '#eceef1', borderRadius: 10, padding: 4, marginBottom: 12 },
   tab: { flex: 1, paddingVertical: 8, alignItems: 'center', borderRadius: 8 },
   tabActive: { backgroundColor: '#fff' },
   tabInner: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  tabText: { fontSize: 12, color: '#9ca3af', fontWeight: '500' },
+  tabText: { fontSize: 12, color: '#6b7280', fontWeight: '500' },
   tabTextActive: { color: '#FF8000', fontWeight: '700' },
-  tabBadge: {
-    backgroundColor: '#FF8000',
-    borderRadius: 8,
-    minWidth: 16,
-    height: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 3,
-  },
+  tabBadge: { backgroundColor: '#FF8000', borderRadius: 8, minWidth: 16, height: 16, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 3 },
   tabBadgeText: { fontSize: 9, color: '#fff', fontWeight: '700' },
+
   section: { paddingHorizontal: 16 },
-  memberRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#fff',
-    borderRadius: 14,
-    padding: 14,
-    marginBottom: 8,
-  },
-  memberAvatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#f3f4f6',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  memberAvatarAdmin: { backgroundColor: '#fff7ed' },
-  memberAvatarText: { fontSize: 13, fontWeight: '700', color: '#6b7280' },
-  memberAvatarTextAdmin: { color: '#FF8000' },
-  memberNameRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 2 },
-  memberName: { fontSize: 14, fontWeight: '600', color: '#111827' },
-  memberDetail: { fontSize: 12, color: '#9ca3af', marginTop: 1 },
-  memberSub: { fontSize: 11, color: '#9ca3af', marginTop: 3 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: '#fff', borderRadius: 14, padding: 14, marginBottom: 8 },
+  avatar: { width: 42, height: 42, borderRadius: 21, backgroundColor: '#f3f4f6', alignItems: 'center', justifyContent: 'center' },
+  avatarAdmin: { width: 42, height: 42, borderRadius: 21, backgroundColor: '#fff7ed', alignItems: 'center', justifyContent: 'center' },
+  avatarText: { fontSize: 13, fontWeight: '700', color: '#6b7280' },
+  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  rowTitle: { fontSize: 14, fontWeight: '600', color: '#111827' },
+  rowSub: { fontSize: 12, color: '#6b7280', marginTop: 2 },
   adminBadge: { backgroundColor: '#ecfdf5', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
   adminBadgeText: { fontSize: 10, color: '#1D9E75', fontWeight: '700' },
-  paidBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    borderRadius: 8,
-    paddingHorizontal: 7,
-    paddingVertical: 4,
-  },
-  paidBadgeYes: { backgroundColor: '#ecfdf5' },
-  paidBadgeNo: { backgroundColor: '#f3f4f6' },
-  paidBadgeText: { fontSize: 11, fontWeight: '600' },
-  paidYesText: { color: '#1D9E75' },
-  paidNoText: { color: '#9ca3af' },
-  cycleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#fff',
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 8,
-  },
-  cycleIcon: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#ecfdf5', alignItems: 'center', justifyContent: 'center' },
-  cycleName: { fontSize: 14, fontWeight: '600', color: '#111827' },
-  cycleSub: { fontSize: 12, color: '#9ca3af', marginTop: 2, marginBottom: 6 },
-  progressBar: { height: 4, backgroundColor: '#f3f4f6', borderRadius: 2, overflow: 'hidden' },
-  progressFill: { height: 4, backgroundColor: '#1D9E75', borderRadius: 2 },
-  cycleAmount: { fontSize: 14, fontWeight: '700', color: '#1D9E75' },
-  payoutRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#fff',
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 8,
-  },
-  payoutIcon: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#fff7ed', alignItems: 'center', justifyContent: 'center' },
-  payoutName: { fontSize: 14, fontWeight: '600', color: '#111827' },
-  payoutSub: { fontSize: 12, color: '#9ca3af', marginTop: 2 },
-  payoutAmount: { fontSize: 14, fontWeight: '700', color: '#FF8000' },
-  emptyTab: { textAlign: 'center', color: '#9ca3af', paddingVertical: 32, fontSize: 14 },
-  emptyRequestsWrap: { alignItems: 'center', paddingTop: 40, gap: 8 },
-  requestRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#fff',
-    borderRadius: 14,
-    padding: 14,
-    marginBottom: 8,
-  },
-  requestAvatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#fff7ed',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  requestUserId: { fontSize: 14, fontWeight: '600', color: '#111827' },
-  requestDate: { fontSize: 12, color: '#9ca3af', marginTop: 2 },
-  requestActions: { flexDirection: 'row', gap: 8 },
-  requestBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  chip: { borderRadius: 8, paddingHorizontal: 8, paddingVertical: 4 },
+  chipText: { fontSize: 11, fontWeight: '700' },
+  empty: { textAlign: 'center', color: '#9ca3af', paddingVertical: 28, fontSize: 14, paddingHorizontal: 12 },
+
+  payoutCard: { backgroundColor: '#fff', borderRadius: 14, padding: 14, marginBottom: 8 },
+  payoutAmount: { fontSize: 15, fontWeight: '800', color: '#16a34a' },
+  payoutStatus: { fontSize: 12.5, fontWeight: '700', marginTop: 6 },
+  decideRow: { flexDirection: 'row', gap: 10, marginTop: 12 },
+  decideBtn: { flex: 1, borderRadius: 10, paddingVertical: 11, alignItems: 'center' },
+  roundBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
   rejectBtn: { backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fca5a5' },
   approveBtn: { backgroundColor: '#FF8000' },
-  contributeBtn: {
-    position: 'absolute',
-    bottom: 24,
-    left: 16,
-    right: 16,
-    backgroundColor: '#FF8000',
-    borderRadius: 14,
-    paddingVertical: 16,
-    alignItems: 'center',
-    elevation: 4,
-    shadowColor: '#FF8000',
-    shadowOpacity: 0.35,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 4 },
-  },
+
+  contributeBtn: { position: 'absolute', left: 16, right: 16, backgroundColor: '#FF8000', borderRadius: 14, paddingVertical: 12, alignItems: 'center', elevation: 4, shadowColor: '#FF8000', shadowOpacity: 0.35, shadowRadius: 8, shadowOffset: { width: 0, height: 4 } },
   contributeBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  contributeBtnSub: { color: 'rgba(255,255,255,0.9)', fontSize: 11.5, marginTop: 1 },
+
+  dialogBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'center', padding: 24 },
+  dialog: { backgroundColor: '#fff', borderRadius: 18, padding: 20 },
+  dialogTitle: { fontSize: 17, fontWeight: '700', color: '#111', marginBottom: 4 },
+  dialogInput: { borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 12, padding: 12, minHeight: 70, marginTop: 12, fontSize: 14, color: '#111', textAlignVertical: 'top' },
 });

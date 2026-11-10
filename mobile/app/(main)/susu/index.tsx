@@ -6,6 +6,7 @@ import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { joinSusuGroup, listMyGroups } from '../../../src/api';
 import { SusuGroup } from '../../../src/types/susu';
+import { durationLabel } from '../../../src/utils/susu';
 
 const fmt = (n: any) => (Number(n) || 0).toFixed(2);
 
@@ -38,7 +39,7 @@ function AdminGroupCard({ group, onPress }: { group: SusuGroup; onPress: () => v
         <View style={{ flex: 1 }}>
           <Text style={styles.cardName}>{group.name}</Text>
           <Text style={styles.cardSub}>
-            GH₵ {fmt(group.contribution_amount)} / {group.cycle_period}
+            GH₵ {fmt(group.contribution_amount)} / {group.cycle_period}{group.duration_cycles ? ` · ${durationLabel(group.duration_cycles, group.cycle_period)}` : ''}
           </Text>
         </View>
         <View style={styles.adminBadge}>
@@ -69,7 +70,7 @@ function MemberGroupCard({ group, onPress }: { group: SusuGroup; onPress: () => 
         <View style={{ flex: 1 }}>
           <Text style={styles.cardName}>{group.name}</Text>
           <Text style={styles.cardSub}>
-            GH₵ {fmt(group.contribution_amount)} / {group.cycle_period}
+            GH₵ {fmt(group.contribution_amount)} / {group.cycle_period}{group.duration_cycles ? ` · ${durationLabel(group.duration_cycles, group.cycle_period)}` : ''}
           </Text>
         </View>
         <View style={[styles.statusBadge, { backgroundColor: (STATUS_COLOR[group.status] ?? '#9ca3af') + '22' }]}>
@@ -108,7 +109,7 @@ function OtherGroupCard({
         <View style={{ flex: 1 }}>
           <Text style={styles.cardName}>{group.name}</Text>
           <Text style={styles.cardSub}>
-            GH₵ {fmt(group.contribution_amount)} / {group.cycle_period}
+            GH₵ {fmt(group.contribution_amount)} / {group.cycle_period}{group.duration_cycles ? ` · ${durationLabel(group.duration_cycles, group.cycle_period)}` : ''}
           </Text>
         </View>
         <View style={[styles.statusBadge, { backgroundColor: (STATUS_COLOR[group.status] ?? '#9ca3af') + '22' }]}>
@@ -263,6 +264,10 @@ export default function SusuGroupsScreen() {
           <Ionicons name="arrow-back" size={22} color="#fff" />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>SokoSusu</Text>
+        <TouchableOpacity onPress={() => router.push('/susu/profile' as any)} style={styles.profileBtn}>
+          <Ionicons name="person-circle-outline" size={18} color="#fff" />
+          <Text style={styles.profileBtnText}>My SokoSusu</Text>
+        </TouchableOpacity>
       </View>
 
       {loading ? (
@@ -307,6 +312,8 @@ export default function SusuGroupsScreen() {
 }
 
 const styles = StyleSheet.create({
+  profileBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: 'rgba(255,255,255,0.18)', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 },
+  profileBtnText: { color: '#fff', fontSize: 12, fontWeight: '700' },
   safe: { flex: 1, backgroundColor: '#fff' },
   header: {
     backgroundColor: '#FF8000',
