@@ -1,28 +1,28 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, Image, Linking, Modal, Pressable, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, AppState, Image, Linking, Modal, Pressable, ScrollView, StyleSheet, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Location from 'expo-location';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { usePathname } from 'expo-router';
 import { Text } from './Text';
 import { useAuthStore } from '../store/authStore';
 import { useOrderAssignmentStore } from '../store/orderAssignmentStore';
 import { weatherApi } from '../api/geo';
-import type { WeatherReport } from '../types/geo';
+import type { RainOutlook, WeatherPhenomenon, WeatherPhenomenonType, WeatherReport } from '../types/geo';
 
-// Foreground-only weather popup, shown at most once every five hours while the
-// app is open. No background task, no stored coordinates: the phone asks for
+// Foreground-only weather popup, shown at most once an hour while the app is
+// open. No background task, no stored coordinates: the phone asks for
 // its location only when a popup is due, and the server rounds it to ~1 km.
 //
 // Cadence (see SokoApp_Weather_and_SokoTraffic_Implementation_Plan.pdf §3.4):
-//  - On foreground: if 5 h have passed since the last popup for THIS account,
+//  - On foreground: if 1 h has passed since the last popup for THIS account,
 //    fetch and show; otherwise arm a timer for the remaining time.
 //  - Timers are cleared in the background and re-checked on resume, so a
 //    boundary crossed while backgrounded shows one popup on return.
 //  - Never stacks over the driver order popup or payment/booking flows —
 //    it waits and re-checks a minute later.
 
-const INTERVAL_MS = 5 * 60 * 60 * 1000;
+const INTERVAL_MS = 60 * 60 * 1000;
 const RETRY_BUSY_MS = 60 * 1000;          // a blocking screen/popup is open
 const RETRY_FAILED_MS = 15 * 60 * 1000;   // offline / provider error
 // Screens where an unprompted popup would interrupt money or a live task.
@@ -69,6 +69,40 @@ function timeLabel(iso?: string) {
 function hourLabel(iso: string) {
   const d = new Date(iso);
   return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: 'numeric' });
+}
+
+// How each warning looks and what to do about it.
+const PHENOMENA: Record<WeatherPhenomenonType, { icon: string; color: string; bg: string; advice: string }> = {
+  THUNDERSTORM: { icon: 'weather-lightning-rainy', color: '#7c3aed', bg: '#f3e8ff', advice: 'Stay indoors if you can and keep away from open ground and tall trees.' },
+  SQUALL: { icon: 'weather-windy', color: '#b91c1c', bg: '#fee2e2', advice: 'Sudden strong winds — secure loads and ride or drive with care.' },
+  RAIN: { icon: 'weather-pouring', color: '#1d4ed8', bg: '#dbeafe', advice: 'Carry an umbrella and allow extra time for trips and deliveries.' },
+  FOG: { icon: 'weather-fog', color: '#475569', bg: '#e2e8f0', advice: 'Very low visibility — drive slowly with your lights on.' },
+  MIST: { icon: 'weather-fog', color: '#0f766e', bg: '#ccfbf1', advice: 'Reduced visibility on the roads — slow down.' },
+  HAZE: { icon: 'weather-hazy', color: '#b45309', bg: '#fef3c7', advice: 'Dusty, hazy air — visibility is reduced. Cover up if you have breathing problems.' },
+};
+
+const minutesUntil = (iso: string) => Math.round((new Date(iso).getTime() - Date.now()) / 60000);
+
+// "Raining now" / "Rain likely this hour" / "Rain likely around 3 PM (in 40 min)".
+// Google forecasts by the hour, so this is the hour rain is most likely to
+// start, not an exact minute.
+function rainHeadline(rain: RainOutlook | null | undefined): { title: string; sub: string } {
+  if (!rain) return { title: 'No rain expected', sub: 'No rain in the forecast for the next 12 hours.' };
+  if (rain.now) return { title: 'It is raining now', sub: `Chance of rain ${rain.chance}% right now.` };
+  const mins = minutesUntil(rain.time);
+  if (mins <= 0) return { title: 'Rain likely within this hour', sub: `${rain.chance}% chance of rain this hour.` };
+  const when = hourLabel(rain.time);
+  if (rain.within_hour) {
+    return { title: `Rain likely within the hour`, sub: `From about ${when} (in ${mins} min) · ${rain.chance}% chance.` };
+  }
+  const hrs = Math.round(mins / 60);
+  return { title: `Rain likely from about ${when}`, sub: `In about ${hrs} hour${hrs === 1 ? '' : 's'} · ${rain.chance}% chance.` };
+}
+
+function phenomenonWhen(p: WeatherPhenomenon) {
+  if (p.now) return 'Now';
+  if (minutesUntil(p.time) <= 0) return 'This hour';
+  return `From ${hourLabel(p.time)}`;
 }
 
 export default function WeatherUpdates() {
@@ -187,7 +221,7 @@ export default function WeatherUpdates() {
     return () => clearTimeout(t);
   }, [token, userId, check]);
 
-  // Snooze for 5 h whenever the popup is closed, whatever state it was in.
+  // Snooze for an hour whenever the popup is closed, whatever state it was in.
   const dismiss = async () => {
     setPhase('hidden');
     const uid = live.current.userId;
@@ -225,7 +259,8 @@ export default function WeatherUpdates() {
               </View>
               <Text style={styles.title}>Weather where you are</Text>
               <Text style={styles.body}>
-                MySokoApp can show you a short weather update every few hours while the app is open. We use your
+                MySokoApp can show you a short weather update every hour while the app is open, with a warning
+                before rain, thunderstorms, squalls, fog, mist or haze. We use your
                 location only to look up the weather at that moment — it isn't stored or tracked.
               </Text>
               {phase === 'ask' ? (
@@ -264,7 +299,7 @@ export default function WeatherUpdates() {
           )}
 
           {phase === 'ready' && report && (
-            <>
+            <ScrollView showsVerticalScrollIndicator={false} bounces={false}>
               {!!place && (
                 <View style={styles.placeRow}>
                   <Ionicons name="location-outline" size={14} color="#888" />
@@ -290,24 +325,58 @@ export default function WeatherUpdates() {
                 <Stat icon="speedometer-outline" label="Wind" value={`${Math.round(report.wind_kph)} km/h`} />
               </View>
 
-              {report.precip_chance >= 50 && (
-                <View style={styles.alert}>
-                  <Ionicons name="rainy-outline" size={16} color="#b45309" />
-                  <Text style={styles.alertText}>Rain is likely — plan deliveries and trips with extra time.</Text>
-                </View>
-              )}
+              {(() => {
+                const rh = rainHeadline(report.rain);
+                const rainy = !!report.rain;
+                return (
+                  <View style={[styles.rainBox, rainy ? styles.rainBoxWet : styles.rainBoxDry]}>
+                    <MaterialCommunityIcons
+                      name={(rainy ? 'weather-pouring' : 'weather-sunny') as any}
+                      size={22}
+                      color={rainy ? '#1d4ed8' : '#15803d'}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.rainTitle, { color: rainy ? '#1e3a8a' : '#166534' }]}>{rh.title}</Text>
+                      <Text style={styles.rainSub}>{rh.sub}</Text>
+                    </View>
+                  </View>
+                );
+              })()}
+
+              {(report.phenomena ?? []).filter((p) => p.type !== 'RAIN').map((p) => {
+                const look = PHENOMENA[p.type];
+                if (!look) return null;
+                return (
+                  <View key={p.type} style={[styles.alert, { backgroundColor: look.bg }]}>
+                    <MaterialCommunityIcons name={look.icon as any} size={20} color={look.color} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.alertTitle, { color: look.color }]}>
+                        {p.label} · {phenomenonWhen(p)}{p.chance ? ` · ${p.chance}%` : ''}
+                      </Text>
+                      <Text style={styles.alertText}>{look.advice}</Text>
+                    </View>
+                  </View>
+                );
+              })}
 
               {report.hourly.length > 0 && (
-                <View style={styles.hoursRow}>
-                  {report.hourly.slice(0, 5).map((h) => (
-                    <View key={h.time} style={styles.hour}>
-                      <Text style={styles.hourTime}>{hourLabel(h.time)}</Text>
-                      {h.icon_url ? <Image source={{ uri: h.icon_url }} style={styles.hourIcon} /> : null}
-                      <Text style={styles.hourTemp}>{Math.round(h.temp_c)}°</Text>
-                      <Text style={styles.hourRain}>{h.precip_chance}%</Text>
-                    </View>
-                  ))}
-                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.hoursRow}>
+                  {report.hourly.map((h) => {
+                    const warn = (h.phenomena ?? []).find((t) => t !== 'RAIN') as WeatherPhenomenonType | undefined;
+                    const wet = (h.phenomena ?? []).includes('RAIN');
+                    return (
+                      <View key={h.time} style={[styles.hour, wet && styles.hourWet]}>
+                        <Text style={styles.hourTime}>{hourLabel(h.time)}</Text>
+                        {h.icon_url ? <Image source={{ uri: h.icon_url }} style={styles.hourIcon} /> : null}
+                        <Text style={styles.hourTemp}>{Math.round(h.temp_c)}°</Text>
+                        <Text style={[styles.hourRain, wet && styles.hourRainWet]}>{h.precip_chance}%</Text>
+                        {warn && PHENOMENA[warn] ? (
+                          <MaterialCommunityIcons name={PHENOMENA[warn].icon as any} size={14} color={PHENOMENA[warn].color} />
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </ScrollView>
               )}
 
               <Text style={styles.updated}>
@@ -317,7 +386,7 @@ export default function WeatherUpdates() {
                 <Text style={styles.primaryText}>Got it</Text>
               </TouchableOpacity>
               <TouchableOpacity onPress={turnOff}><Text style={styles.subtleLink}>Don't show weather updates</Text></TouchableOpacity>
-            </>
+            </ScrollView>
           )}
         </Pressable>
       </Pressable>
@@ -337,7 +406,7 @@ function Stat({ icon, label, value }: { icon: string; label: string; value: stri
 
 const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'center', padding: 24 },
-  card: { backgroundColor: '#fff', borderRadius: 20, padding: 20, paddingTop: 22 },
+  card: { backgroundColor: '#fff', borderRadius: 20, padding: 20, paddingTop: 22, maxHeight: '90%' },
   close: { position: 'absolute', top: 12, right: 12, zIndex: 2, padding: 4 },
   center: { alignItems: 'center', paddingVertical: 24, gap: 12 },
   iconBubble: { width: 56, height: 56, borderRadius: 28, backgroundColor: '#FFF4E8', alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 12 },
@@ -358,13 +427,21 @@ const styles = StyleSheet.create({
   stat: { flex: 1, alignItems: 'center', gap: 2 },
   statValue: { fontSize: 14, fontWeight: '700', color: '#111' },
   statLabel: { fontSize: 11, color: '#888' },
-  alert: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#FEF3C7', borderRadius: 12, padding: 10, marginTop: 12 },
-  alertText: { flex: 1, fontSize: 12.5, color: '#92400e' },
-  hoursRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 14 },
-  hour: { alignItems: 'center', flex: 1 },
+  rainBox: { flexDirection: 'row', alignItems: 'center', gap: 10, borderRadius: 12, padding: 12, marginTop: 12 },
+  rainBoxWet: { backgroundColor: '#eff6ff' },
+  rainBoxDry: { backgroundColor: '#f0fdf4' },
+  rainTitle: { fontSize: 14, fontWeight: '700' },
+  rainSub: { fontSize: 12, color: '#555', marginTop: 1 },
+  alert: { flexDirection: 'row', alignItems: 'center', gap: 10, borderRadius: 12, padding: 10, marginTop: 8 },
+  alertTitle: { fontSize: 13, fontWeight: '700' },
+  alertText: { fontSize: 12, color: '#444', marginTop: 1 },
+  hoursRow: { flexDirection: 'row', gap: 6, marginTop: 14 },
+  hour: { alignItems: 'center', width: 50, paddingVertical: 6, borderRadius: 10 },
+  hourWet: { backgroundColor: '#eff6ff' },
   hourTime: { fontSize: 11, color: '#888' },
   hourIcon: { width: 28, height: 28, marginVertical: 2 },
   hourTemp: { fontSize: 13, fontWeight: '700', color: '#111' },
-  hourRain: { fontSize: 10.5, color: '#2563eb' },
+  hourRain: { fontSize: 10.5, color: '#9ca3af' },
+  hourRainWet: { color: '#1d4ed8', fontWeight: '700' },
   updated: { fontSize: 11, color: '#999', textAlign: 'center', marginTop: 14 },
 });

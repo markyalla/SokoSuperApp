@@ -8,6 +8,31 @@ export interface WeatherHour {
   condition_type: string;
   icon_url?: string;
   precip_chance: number;
+  thunder_chance?: number;
+  visibility_km?: number;
+  gust_kph?: number;
+  phenomena?: WeatherPhenomenonType[];
+}
+
+export type WeatherPhenomenonType = 'THUNDERSTORM' | 'SQUALL' | 'RAIN' | 'FOG' | 'MIST' | 'HAZE';
+
+// One warning: what, when it starts (now = already happening), and for
+// rain/thunder the highest chance in the forecast window.
+export interface WeatherPhenomenon {
+  type: WeatherPhenomenonType;
+  label: string;
+  time: string;
+  now: boolean;
+  chance?: number;
+}
+
+// When rain is most likely to start. Google forecasts by the hour, so `time`
+// is the start of an hour.
+export interface RainOutlook {
+  time: string;
+  chance: number;
+  within_hour: boolean;
+  now: boolean;
 }
 
 export interface WeatherReport {
@@ -24,7 +49,13 @@ export interface WeatherReport {
   precip_type?: string;
   wind_kph: number;
   uv_index: number;
+  thunder_chance?: number;
+  visibility_km?: number;
+  gust_kph?: number;
   hourly: WeatherHour[];
+  // Optional so an older API (before phenomena were added) still renders.
+  phenomena?: WeatherPhenomenon[];
+  rain?: RainOutlook | null;
   source: string;
 }
 

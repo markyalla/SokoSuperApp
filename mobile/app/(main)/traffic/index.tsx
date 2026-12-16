@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Keyboard, Linking, Platform, ScrollView, StatusBar, StyleSheet, TouchableOpacity, View,
+  ActivityIndicator, Alert, Keyboard, Linking, Platform, ScrollView, StatusBar, StyleSheet, TouchableOpacity, View,
 } from 'react-native';
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 import * as Location from 'expo-location';
@@ -13,47 +13,56 @@ import { useAuthStore } from '../../../src/store/authStore';
 import { trafficApi } from '../../../src/api/geo';
 import { googleRouteMapAvailable } from '../../../src/config/maps';
 import { decodePolyline, formatDistance, formatDuration } from '../../../src/utils/polyline';
-import type { LatLng, PlaceSuggestion, TrafficRoute, TravelMode } from '../../../src/types/geo';
+import { ALT_COLOR, MODES, googleMapsUrl, modeIcon, trafficLabel, trafficLines } from '../../../src/utils/trafficUi';
+import { useTripStore, type Endpoint, type TripRecord } from '../../../src/store/tripStore';
+import type { PlaceSuggestion, TravelMode } from '../../../src/types/geo';
 
-type Endpoint = LatLng & { label: string; fromGps?: boolean };
 type Field = 'origin' | 'destination';
-
-const MODES: { key: TravelMode; label: string; icon: string; gmaps: string }[] = [
-  { key: 'DRIVE', label: 'Car', icon: 'car-outline', gmaps: 'driving' },
-  { key: 'TWO_WHEELER', label: 'Motorbike', icon: 'bicycle-outline', gmaps: 'two-wheeler' },
-  { key: 'WALK', label: 'Walk', icon: 'walk-outline', gmaps: 'walking' },
-];
-
-const TRAFFIC_COLORS: Record<string, string> = {
-  NORMAL: '#2563eb',
-  SLOW: '#f59e0b',
-  TRAFFIC_JAM: '#dc2626',
-};
-const ALT_COLOR = '#9ca3af';
 
 // Places sessions group the keystrokes + the final details call into one
 // billed session. Google wants a URL-safe token of at most 36 characters.
 const newSession = () =>
   Array.from({ length: 32 }, () => 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[Math.floor(Math.random() * 62)]).join('');
 
-function trafficLabel(r: TrafficRoute): { text: string; color: string } | null {
-  // Only label traffic when the provider actually returned traffic data.
-  if (!r.traffic_segments?.length) return null;
-  const jam = r.traffic_segments.some((s) => s.speed === 'TRAFFIC_JAM');
-  const slow = r.traffic_segments.some((s) => s.speed === 'SLOW');
-  if (jam) return { text: 'Heavy traffic', color: TRAFFIC_COLORS.TRAFFIC_JAM };
-  if (slow) return { text: 'Some slow traffic', color: TRAFFIC_COLORS.SLOW };
-  return { text: 'Traffic is normal', color: '#16a34a' };
+function tripWhen(ts: number) {
+  const d = new Date(ts);
+  const today = new Date();
+  const yesterday = new Date(Date.now() - 86400000);
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (d.toDateString() === today.toDateString()) return `Today ${time}`;
+  if (d.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ` ${time}`;
 }
+
+// Strip the "Current location · " prefix for history labels.
+const shortLabel = (e: Endpoint) => e.label.replace(/^Current location · /, '');
 
 export default function SokoTrafficScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { tokens } = useAuthStore() as any;
+  const { tokens, user } = useAuthStore() as any;
   const token: string = tokens?.access;
+  const userId: string | null = user?.user?.id || user?.id || null;
 
-  const [origin, setOrigin] = useState<Endpoint | null>(null);
-  const [destination, setDestination] = useState<Endpoint | null>(null);
+  // Plan + history live in a store so the full-screen map shares them and they
+  // survive going back to the home screen.
+  const origin = useTripStore((s) => s.origin);
+  const destination = useTripStore((s) => s.destination);
+  const mode = useTripStore((s) => s.mode);
+  const routes = useTripStore((s) => s.routes);
+  const selectedId = useTripStore((s) => s.selectedId);
+  const computedAt = useTripStore((s) => s.computedAt);
+  const history = useTripStore((s) => s.history);
+  const planVersion = useTripStore((s) => s.planVersion);
+  const { setOrigin, setDestination, setMode, setRoutes, setSelectedId, recordTrip, removeTrip, clearHistory, loadTrip, loadHistory } =
+    useTripStore.getState();
+
+  useEffect(() => { loadHistory(userId); }, [userId, loadHistory]);
+
+  // Set when the user taps "Continue" on a trip: open the live map as soon as
+  // fresh routes from their current position arrive.
+  const pendingStart = useRef(false);
+
   const [locating, setLocating] = useState(false);
   const [permState, setPermState] = useState<'unknown' | 'granted' | 'ask' | 'blocked'>('unknown');
   const [gpsError, setGpsError] = useState('');
@@ -66,18 +75,14 @@ export default function SokoTrafficScreen() {
   const session = useRef(newSession());
   const abortRef = useRef<AbortController | null>(null);
 
-  const [mode, setMode] = useState<TravelMode>('DRIVE');
-  const [routes, setRoutes] = useState<TrafficRoute[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loadingRoutes, setLoadingRoutes] = useState(false);
   const [routeError, setRouteError] = useState('');
-  const [computedAt, setComputedAt] = useState<string>('');
   const [showSteps, setShowSteps] = useState(false);
 
   const mapRef = useRef<MapView>(null);
 
   // ---------- origin from GPS ----------
-  const locate = useCallback(async () => {
+  const locate = useCallback(async (apply = true): Promise<Endpoint | null> => {
     setGpsError('');
     setLocating(true);
     try {
@@ -88,7 +93,7 @@ export default function SokoTrafficScreen() {
       const coords = pos?.coords ?? (await Location.getLastKnownPositionAsync())?.coords;
       if (!coords) {
         setGpsError("We couldn't get a GPS fix. Move to an open area or search for your starting point.");
-        return;
+        return null;
       }
       let label = 'Current location';
       try {
@@ -96,20 +101,24 @@ export default function SokoTrafficScreen() {
         const parts = [p?.name || p?.street, p?.district || p?.city].filter(Boolean);
         if (parts.length) label = `Current location · ${parts.join(', ')}`;
       } catch {}
-      setOrigin({ lat: coords.latitude, lng: coords.longitude, label, fromGps: true });
+      const ep: Endpoint = { lat: coords.latitude, lng: coords.longitude, label, fromGps: true };
+      if (apply) setOrigin(ep);
+      return ep;
     } catch {
       setGpsError("We couldn't get your location. Search for your starting point instead.");
+      return null;
     } finally {
       setLocating(false);
     }
-  }, []);
+  }, [setOrigin]);
 
   useEffect(() => {
     (async () => {
       const perm = await Location.getForegroundPermissionsAsync();
       if (perm.status === 'granted') {
         setPermState('granted');
-        locate();
+        // Keep a plan the user already has (e.g. coming back from home).
+        if (!useTripStore.getState().origin) locate();
       } else {
         setPermState(perm.canAskAgain ? 'ask' : 'blocked');
       }
@@ -180,8 +189,6 @@ export default function SokoTrafficScreen() {
       setActiveField(null);
       setQuery('');
       setSuggestions([]);
-      setRoutes([]);
-      setSelectedId(null);
     } catch (e: any) {
       setSearchError(e?.response?.data?.error || 'That place could not be loaded. Please pick another.');
     } finally {
@@ -199,24 +206,30 @@ export default function SokoTrafficScreen() {
     try {
       const res = await trafficApi.routes(token, origin, destination, m);
       const list = res.routes || [];
-      setRoutes(list);
-      setComputedAt(res.computed_at);
       const best = list.find((r) => r.is_fastest) || list[0];
-      setSelectedId(best?.id ?? null);
+      setRoutes(list, res.computed_at, best?.id ?? null);
+      if (best) {
+        recordTrip({ distanceMeters: best.distance_meters, durationSeconds: best.duration_seconds });
+        if (pendingStart.current) {
+          pendingStart.current = false;
+          router.push('/traffic/map?autostart=1' as any);
+        }
+      }
     } catch (e: any) {
-      setRoutes([]);
-      setSelectedId(null);
+      pendingStart.current = false;
+      setRoutes([], '', null);
       setRouteError(e?.response?.data?.error || e?.message || "We couldn't find a route. Please try again.");
     } finally {
       setLoadingRoutes(false);
     }
-  }, [origin, destination, mode, token]);
+  }, [origin, destination, mode, token, setRoutes, recordTrip, router]);
 
-  // Recalculate automatically only when the trip itself changes.
+  // Recalculate automatically only when the trip itself changes — and not on
+  // return to this screen when routes for the same trip are still loaded.
   useEffect(() => {
-    if (origin && destination) findRoutes(mode);
+    if (origin && destination && !useTripStore.getState().routes.length) findRoutes(mode);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [origin?.lat, origin?.lng, destination?.lat, destination?.lng, mode]);
+  }, [planVersion]);
 
   const decoded = useMemo(() => {
     const out: Record<string, { latitude: number; longitude: number }[]> = {};
@@ -242,14 +255,38 @@ export default function SokoTrafficScreen() {
 
   const openInGoogleMaps = () => {
     if (!origin || !destination) return;
-    const travelmode = MODES.find((m) => m.key === mode)?.gmaps || 'driving';
-    const url =
-      `https://www.google.com/maps/dir/?api=1` +
-      `&origin=${origin.lat},${origin.lng}` +
-      `&destination=${destination.lat},${destination.lng}` +
-      `&travelmode=${travelmode}&dir_action=navigate`;
-    Linking.openURL(url);
+    Linking.openURL(googleMapsUrl(origin, destination, mode));
   };
+
+  const openMap = (start = false) => router.push((start ? '/traffic/map?autostart=1' : '/traffic/map') as any);
+
+  // ---------- history ----------
+  const activeTrip = history.find((t) => t.status === 'in_progress') || null;
+
+  // "Continue": go from where the user is now to the trip's destination and
+  // start following them live. Without GPS, fall back to the saved start.
+  const continueTrip = async (trip: TripRecord) => {
+    setActiveField(null);
+    let here: Endpoint | null = null;
+    if (permState === 'granted') here = await locate(false);
+    pendingStart.current = true;
+    loadTrip(trip, here);
+  };
+
+  const openTrip = (trip: TripRecord) => {
+    setActiveField(null);
+    if (trip.status === 'in_progress') {
+      continueTrip(trip);
+      return;
+    }
+    loadTrip(trip);
+  };
+
+  const confirmClear = () =>
+    Alert.alert('Clear trip history?', 'All saved trips on this phone will be removed.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Clear', style: 'destructive', onPress: clearHistory },
+    ]);
 
   const swap = () => {
     if (!origin || !destination) return;
@@ -258,24 +295,10 @@ export default function SokoTrafficScreen() {
   };
 
   // ---------- render helpers ----------
-  const renderTrafficLines = (r: TrafficRoute) => {
-    const pts = decoded[r.id] || [];
-    if (pts.length < 2) return null;
-    const lines = [
-      <Polyline key={`${r.id}_base`} coordinates={pts} strokeColor={TRAFFIC_COLORS.NORMAL} strokeWidth={6} zIndex={2} />,
-    ];
-    r.traffic_segments
-      .filter((s) => s.speed === 'SLOW' || s.speed === 'TRAFFIC_JAM')
-      .forEach((s, i) => {
-        const seg = pts.slice(s.start_index, s.end_index + 1);
-        if (seg.length >= 2) {
-          lines.push(
-            <Polyline key={`${r.id}_seg_${i}`} coordinates={seg} strokeColor={TRAFFIC_COLORS[s.speed]} strokeWidth={6} zIndex={3} />,
-          );
-        }
-      });
-    return lines;
-  };
+  const renderTrafficLines = (r: (typeof routes)[number]) =>
+    trafficLines(r, decoded[r.id] || []).map((l) => (
+      <Polyline key={l.key} coordinates={l.coords} strokeColor={l.color} strokeWidth={6} zIndex={l.z} />
+    ));
 
   const tl = selected ? trafficLabel(selected) : null;
 
@@ -293,6 +316,22 @@ export default function SokoTrafficScreen() {
       </View>
 
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: insets.bottom + 32 }}>
+        {/* Journey in progress */}
+        {activeTrip && !activeField && (
+          <TouchableOpacity style={styles.continueCard} onPress={() => continueTrip(activeTrip)} activeOpacity={0.85}>
+            <View style={styles.continueIcon}>
+              <Ionicons name="navigate" size={20} color="#fff" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.continueTitle}>Continue your journey</Text>
+              <Text style={styles.continueSub} numberOfLines={1}>
+                {shortLabel(activeTrip.origin)} → {shortLabel(activeTrip.destination)}
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={20} color="#FF8000" />
+          </TouchableOpacity>
+        )}
+
         {/* Trip card */}
         <View style={styles.tripCard}>
           <View style={styles.tripRow}>
@@ -308,7 +347,7 @@ export default function SokoTrafficScreen() {
               )}
             </TouchableOpacity>
             {permState === 'granted' && !origin?.fromGps && !locating && (
-              <TouchableOpacity onPress={locate} hitSlop={8} accessibilityLabel="Use my location">
+              <TouchableOpacity onPress={() => locate()} hitSlop={8} accessibilityLabel="Use my location">
                 <Ionicons name="locate-outline" size={20} color="#FF8000" />
               </TouchableOpacity>
             )}
@@ -339,8 +378,9 @@ export default function SokoTrafficScreen() {
             <View style={{ flex: 1, marginLeft: 10 }}>
               <Text style={styles.infoTitle}>Start from where you are</Text>
               <Text style={styles.infoBody}>
-                SokoTraffic uses your location only while you plan a route, to start it from where you are. It isn't
-                stored or tracked. You can also search for a starting point instead.
+                SokoTraffic uses your location to start a route from where you are and, during a journey, to move
+                your pointer on the map while it is open. Your recent trips are saved on this phone only. You can
+                also search for a starting point instead.
               </Text>
               <TouchableOpacity
                 style={styles.infoBtn}
@@ -427,6 +467,9 @@ export default function SokoTrafficScreen() {
               <Marker coordinate={{ latitude: origin.lat, longitude: origin.lng }} title="Start" pinColor="green" />
               <Marker coordinate={{ latitude: destination.lat, longitude: destination.lng }} title={destination.label} pinColor="red" />
             </MapView>
+            <TouchableOpacity style={styles.expandBtn} onPress={() => openMap()} accessibilityLabel="Full-screen map">
+              <Ionicons name="expand" size={20} color="#111" />
+            </TouchableOpacity>
           </View>
         )}
         {routes.length > 0 && !googleRouteMapAvailable && (
@@ -448,7 +491,7 @@ export default function SokoTrafficScreen() {
             </TouchableOpacity>
           </View>
         )}
-        {!loadingRoutes && !origin && !destination && !activeField && (
+        {!loadingRoutes && !destination && !activeField && history.length === 0 && (
           <Text style={styles.empty}>Choose where you're going to compare routes with live traffic.</Text>
         )}
 
@@ -488,20 +531,28 @@ export default function SokoTrafficScreen() {
                 <Text style={styles.trafficText}>{tl.text} on this route</Text>
               </View>
             )}
-            <TouchableOpacity style={styles.primary} onPress={openInGoogleMaps}>
+            <TouchableOpacity style={styles.primary} onPress={() => openMap(true)}>
               <Ionicons name="navigate" size={18} color="#fff" />
-              <Text style={styles.primaryText}>Start in Google Maps</Text>
+              <Text style={styles.primaryText}>Start journey</Text>
             </TouchableOpacity>
-            <Text style={styles.footnote}>Google Maps gives voice directions and may adjust the route as traffic changes.</Text>
+            <Text style={styles.footnote}>Follow your trip live on the SokoTraffic map.</Text>
+            <TouchableOpacity style={[styles.secondary, styles.gmapsBtn]} onPress={openInGoogleMaps}>
+              <Ionicons name="logo-google" size={16} color="#FF8000" />
+              <Text style={styles.secondaryText}>Voice directions in Google Maps</Text>
+            </TouchableOpacity>
 
             <View style={styles.secondaryRow}>
+              <TouchableOpacity style={styles.secondary} onPress={() => openMap()}>
+                <Ionicons name="expand" size={16} color="#FF8000" />
+                <Text style={styles.secondaryText}>Full map</Text>
+              </TouchableOpacity>
               <TouchableOpacity style={styles.secondary} onPress={() => setShowSteps((v) => !v)}>
                 <Ionicons name="list-outline" size={16} color="#FF8000" />
                 <Text style={styles.secondaryText}>{showSteps ? 'Hide directions' : 'Directions'}</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.secondary} onPress={() => findRoutes()}>
                 <Ionicons name="refresh" size={16} color="#FF8000" />
-                <Text style={styles.secondaryText}>Refresh traffic</Text>
+                <Text style={styles.secondaryText}>Refresh</Text>
               </TouchableOpacity>
             </View>
 
@@ -524,6 +575,46 @@ export default function SokoTrafficScreen() {
                 Estimates, not guarantees · updated {new Date(computedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} · Routes by Google
               </Text>
             )}
+          </View>
+        )}
+
+        {/* Trip history */}
+        {history.length > 0 && !activeField && (
+          <View style={styles.historyCard}>
+            <View style={styles.historyHead}>
+              <Text style={styles.historyTitle}>Your trips</Text>
+              <TouchableOpacity onPress={confirmClear} hitSlop={8}>
+                <Text style={styles.clearText}>Clear</Text>
+              </TouchableOpacity>
+            </View>
+            {history.map((t) => {
+              const inProgress = t.status === 'in_progress';
+              return (
+                <TouchableOpacity key={t.id} style={styles.historyRow} onPress={() => openTrip(t)} activeOpacity={0.8}>
+                  <View style={[styles.historyIcon, inProgress && styles.historyIconLive]}>
+                    <Ionicons name={modeIcon(t.mode) as any} size={18} color={inProgress ? '#fff' : '#FF8000'} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.historyMain} numberOfLines={1}>
+                      {shortLabel(t.origin)} → {shortLabel(t.destination)}
+                    </Text>
+                    <Text style={styles.historySub} numberOfLines={1}>
+                      {tripWhen(t.updatedAt)}
+                      {t.distanceMeters ? ` · ${formatDistance(t.distanceMeters)}` : ''}
+                      {t.status === 'completed' ? ' · Finished' : ''}
+                    </Text>
+                  </View>
+                  {inProgress ? (
+                    <Text style={styles.continueBadge}>Continue</Text>
+                  ) : (
+                    <TouchableOpacity onPress={() => removeTrip(t.id)} hitSlop={10} accessibilityLabel="Remove trip">
+                      <Ionicons name="close" size={18} color="#bbb" />
+                    </TouchableOpacity>
+                  )}
+                </TouchableOpacity>
+              );
+            })}
+            <Text style={styles.footnote}>Saved on this phone only.</Text>
           </View>
         )}
       </ScrollView>
@@ -572,6 +663,24 @@ const styles = StyleSheet.create({
   modeTextActive: { color: '#fff' },
 
   mapWrap: { height: 280, marginHorizontal: 16, marginTop: 14, borderRadius: 16, overflow: 'hidden', backgroundColor: '#e5e7eb' },
+  expandBtn: { position: 'absolute', top: 10, right: 10, width: 40, height: 40, borderRadius: 20, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', elevation: 4, shadowColor: '#000', shadowOpacity: 0.2, shadowRadius: 4, shadowOffset: { width: 0, height: 2 } },
+  gmapsBtn: { flex: 0, marginTop: 10 },
+
+  continueCard: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: '#fff', marginHorizontal: 16, marginTop: 16, borderRadius: 16, padding: 14, borderWidth: 1.5, borderColor: '#FF8000' },
+  continueIcon: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#FF8000', alignItems: 'center', justifyContent: 'center' },
+  continueTitle: { fontSize: 15, fontWeight: '700', color: '#111' },
+  continueSub: { fontSize: 12.5, color: '#666', marginTop: 1 },
+
+  historyCard: { backgroundColor: '#fff', marginHorizontal: 16, marginTop: 18, borderRadius: 16, padding: 14 },
+  historyHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
+  historyTitle: { fontSize: 15, fontWeight: '700', color: '#111' },
+  clearText: { fontSize: 13, color: '#999', fontWeight: '600' },
+  historyRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 11, borderBottomWidth: 0.5, borderBottomColor: '#f0f0f0' },
+  historyIcon: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#FFF4E8', alignItems: 'center', justifyContent: 'center' },
+  historyIconLive: { backgroundColor: '#FF8000' },
+  historyMain: { fontSize: 14, fontWeight: '600', color: '#111' },
+  historySub: { fontSize: 12, color: '#888', marginTop: 1 },
+  continueBadge: { fontSize: 12, fontWeight: '700', color: '#fff', backgroundColor: '#FF8000', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10, overflow: 'hidden' },
   noMap: { fontSize: 12.5, color: '#888', marginHorizontal: 16, marginTop: 14, textAlign: 'center' },
 
   center: { alignItems: 'center', paddingVertical: 24, gap: 8 },

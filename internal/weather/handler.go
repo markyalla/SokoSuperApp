@@ -17,7 +17,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const hourlySlots = 6
+// hourlySlots is how far ahead the popup looks for rain and other weather
+// (the first slot is the current hour).
+const hourlySlots = 12
 
 // cacheTTL is WEATHER_CACHE_SECONDS (default 0 = off). Only turn it on once
 // you have confirmed the Google Maps Platform terms allow caching Weather API
@@ -44,7 +46,7 @@ func GetCurrent(client *Client, rdb *redis.Client) gin.HandlerFunc {
 			return
 		}
 		lat, lng = googleapi.Coarsen(lat, 2), googleapi.Coarsen(lng, 2)
-		cacheKey := fmt.Sprintf("weather:v1:%.2f:%.2f", lat, lng)
+		cacheKey := fmt.Sprintf("weather:v2:%.2f:%.2f", lat, lng)
 
 		if ttl > 0 && rdb != nil {
 			if raw, err := rdb.Get(c.Request.Context(), cacheKey).Bytes(); err == nil {

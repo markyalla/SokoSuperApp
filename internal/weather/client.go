@@ -37,31 +37,43 @@ func NewClientFromEnv() *Client {
 
 // Hour is one slot of the near-term outlook.
 type Hour struct {
-	Time          string  `json:"time"`
-	TempC         float64 `json:"temp_c"`
-	Condition     string  `json:"condition"`
-	ConditionType string  `json:"condition_type"`
-	IconURL       string  `json:"icon_url,omitempty"`
-	PrecipChance  int     `json:"precip_chance"`
+	Time          string   `json:"time"`
+	TempC         float64  `json:"temp_c"`
+	Condition     string   `json:"condition"`
+	ConditionType string   `json:"condition_type"`
+	IconURL       string   `json:"icon_url,omitempty"`
+	PrecipChance  int      `json:"precip_chance"`
+	ThunderChance int      `json:"thunder_chance"`
+	VisibilityKm  *float64 `json:"visibility_km,omitempty"`
+	GustKph       float64  `json:"gust_kph"`
+	Phenomena     []string `json:"phenomena"`
 }
 
 // Report is the normalized response returned to the app.
 type Report struct {
-	Time          string  `json:"time"`
-	TimeZone      string  `json:"time_zone,omitempty"`
-	IsDaytime     bool    `json:"is_daytime"`
-	TempC         float64 `json:"temp_c"`
-	FeelsLikeC    float64 `json:"feels_like_c"`
-	Condition     string  `json:"condition"`
-	ConditionType string  `json:"condition_type"`
-	IconURL       string  `json:"icon_url,omitempty"`
-	HumidityPct   int     `json:"humidity_pct"`
-	PrecipChance  int     `json:"precip_chance"`
-	PrecipType    string  `json:"precip_type,omitempty"`
-	WindKph       float64 `json:"wind_kph"`
-	UVIndex       int     `json:"uv_index"`
-	Hourly        []Hour  `json:"hourly"`
-	Source        string  `json:"source"`
+	Time          string   `json:"time"`
+	TimeZone      string   `json:"time_zone,omitempty"`
+	IsDaytime     bool     `json:"is_daytime"`
+	TempC         float64  `json:"temp_c"`
+	FeelsLikeC    float64  `json:"feels_like_c"`
+	Condition     string   `json:"condition"`
+	ConditionType string   `json:"condition_type"`
+	IconURL       string   `json:"icon_url,omitempty"`
+	HumidityPct   int      `json:"humidity_pct"`
+	PrecipChance  int      `json:"precip_chance"`
+	PrecipType    string   `json:"precip_type,omitempty"`
+	WindKph       float64  `json:"wind_kph"`
+	UVIndex       int      `json:"uv_index"`
+	ThunderChance int      `json:"thunder_chance"`
+	VisibilityKm  *float64 `json:"visibility_km,omitempty"`
+	GustKph       float64  `json:"gust_kph"`
+	Hourly        []Hour   `json:"hourly"`
+	// Phenomena lists thunderstorm/squall/rain/fog/mist/haze now or in the
+	// forecast window, most severe first. Rain is when rain is most likely to
+	// start (nil when none is expected).
+	Phenomena []Phenomenon `json:"phenomena"`
+	Rain      *RainOutlook `json:"rain,omitempty"`
+	Source    string       `json:"source"`
 }
 
 // --- provider wire types (only the fields we read) ---
@@ -85,23 +97,55 @@ type gPrecip struct {
 	} `json:"probability"`
 }
 
+type gVisibility struct {
+	Distance *float64 `json:"distance"`
+	Unit     string   `json:"unit"`
+}
+
+// km converts Google's visibility to kilometres; ok is false when the
+// provider sent none.
+func (v gVisibility) km() (float64, bool) {
+	if v.Distance == nil {
+		return 0, false
+	}
+	if v.Unit == "MILES" {
+		return *v.Distance * 1.609344, true
+	}
+	return *v.Distance, true
+}
+
+type gSpeed struct {
+	Value float64 `json:"value"`
+	Unit  string  `json:"unit"`
+}
+
+func (s gSpeed) kph() float64 {
+	if s.Unit == "MILES_PER_HOUR" {
+		return s.Value * 1.609344
+	}
+	return s.Value
+}
+
+type gWind struct {
+	Speed gSpeed `json:"speed"`
+	Gust  gSpeed `json:"gust"`
+}
+
 type gCurrent struct {
 	CurrentTime string `json:"currentTime"`
 	TimeZone    struct {
 		ID string `json:"id"`
 	} `json:"timeZone"`
-	IsDaytime            bool       `json:"isDaytime"`
-	WeatherCondition     gCondition `json:"weatherCondition"`
-	Temperature          gTemp      `json:"temperature"`
-	FeelsLikeTemperature gTemp      `json:"feelsLikeTemperature"`
-	RelativeHumidity     int        `json:"relativeHumidity"`
-	UVIndex              int        `json:"uvIndex"`
-	Precipitation        gPrecip    `json:"precipitation"`
-	Wind                 struct {
-		Speed struct {
-			Value float64 `json:"value"`
-		} `json:"speed"`
-	} `json:"wind"`
+	IsDaytime               bool        `json:"isDaytime"`
+	WeatherCondition        gCondition  `json:"weatherCondition"`
+	Temperature             gTemp       `json:"temperature"`
+	FeelsLikeTemperature    gTemp       `json:"feelsLikeTemperature"`
+	RelativeHumidity        int         `json:"relativeHumidity"`
+	UVIndex                 int         `json:"uvIndex"`
+	Precipitation           gPrecip     `json:"precipitation"`
+	ThunderstormProbability int         `json:"thunderstormProbability"`
+	Visibility              gVisibility `json:"visibility"`
+	Wind                    gWind       `json:"wind"`
 }
 
 type gHours struct {
@@ -109,9 +153,13 @@ type gHours struct {
 		Interval struct {
 			StartTime string `json:"startTime"`
 		} `json:"interval"`
-		WeatherCondition gCondition `json:"weatherCondition"`
-		Temperature      gTemp      `json:"temperature"`
-		Precipitation    gPrecip    `json:"precipitation"`
+		WeatherCondition        gCondition  `json:"weatherCondition"`
+		Temperature             gTemp       `json:"temperature"`
+		Precipitation           gPrecip     `json:"precipitation"`
+		ThunderstormProbability int         `json:"thunderstormProbability"`
+		RelativeHumidity        int         `json:"relativeHumidity"`
+		Visibility              gVisibility `json:"visibility"`
+		Wind                    gWind       `json:"wind"`
 	} `json:"forecastHours"`
 }
 
@@ -203,23 +251,61 @@ func (c *Client) Current(ctx context.Context, lat, lng float64, hours int) (*Rep
 		HumidityPct:   cur.RelativeHumidity,
 		PrecipChance:  cur.Precipitation.Probability.Percent,
 		PrecipType:    cur.Precipitation.Probability.Type,
-		WindKph:       cur.Wind.Speed.Value,
+		WindKph:       cur.Wind.Speed.kph(),
 		UVIndex:       cur.UVIndex,
+		ThunderChance: cur.ThunderstormProbability,
+		GustKph:       cur.Wind.Gust.kph(),
 		Hourly:        []Hour{},
+		Phenomena:     []Phenomenon{},
 		Source:        "Google Weather",
+	}
+	curVis, curHasVis := cur.Visibility.km()
+	if curHasVis {
+		r.VisibilityKm = &curVis
 	}
 	for i, h := range hrs.ForecastHours {
 		if i >= hours {
 			break
 		}
-		r.Hourly = append(r.Hourly, Hour{
+		vis, hasVis := h.Visibility.km()
+		hour := Hour{
 			Time:          h.Interval.StartTime,
 			TempC:         h.Temperature.Degrees,
 			Condition:     h.WeatherCondition.Description.Text,
 			ConditionType: h.WeatherCondition.Type,
 			IconURL:       iconURL(h.WeatherCondition.IconBaseURI),
 			PrecipChance:  h.Precipitation.Probability.Percent,
+			ThunderChance: h.ThunderstormProbability,
+			GustKph:       h.Wind.Gust.kph(),
+		}
+		if hasVis {
+			v := vis
+			hour.VisibilityKm = &v
+		}
+		hour.Phenomena = detect(conditions{
+			Type:        h.WeatherCondition.Type,
+			Description: h.WeatherCondition.Description.Text,
+			PrecipPct:   hour.PrecipChance,
+			ThunderPct:  hour.ThunderChance,
+			HasVis:      hasVis,
+			VisKm:       vis,
+			RH:          h.RelativeHumidity,
+			WindKph:     h.Wind.Speed.kph(),
+			GustKph:     hour.GustKph,
 		})
+		r.Hourly = append(r.Hourly, hour)
 	}
+	summarize(r, conditions{
+		Type:        cur.WeatherCondition.Type,
+		Description: cur.WeatherCondition.Description.Text,
+		PrecipPct:   r.PrecipChance,
+		ThunderPct:  r.ThunderChance,
+		HasVis:      curHasVis,
+		VisKm:       curVis,
+		RH:          cur.RelativeHumidity,
+		WindKph:     r.WindKph,
+		GustKph:     r.GustKph,
+		Observed:    true,
+	})
 	return r, nil
 }

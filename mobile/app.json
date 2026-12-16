@@ -67,17 +67,17 @@
         }
       ]
     ],
-    "owner": "mysokoapp",
+    "owner": "sokolabs-team",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
     "extra": {
       "eas": {
-        "projectId": "60efea1f-ba68-4df6-ac4c-1b2604fd3e55"
+        "projectId": "6fe6718c-3654-4082-97f2-ebb76ef2d646"
       }
     },
     "updates": {
-      "url": "https://u.expo.dev/60efea1f-ba68-4df6-ac4c-1b2604fd3e55"
-    },
-    "runtimeVersion": {
-      "policy": "appVersion"
+      "url": "https://u.expo.dev/6fe6718c-3654-4082-97f2-ebb76ef2d646"
     }
   }
 }
