@@ -21,15 +21,35 @@ import (
 // (the first slot is the current hour).
 const hourlySlots = 12
 
-// cacheTTL is WEATHER_CACHE_SECONDS (default 0 = off). Only turn it on once
-// you have confirmed the Google Maps Platform terms allow caching Weather API
-// content for that long; nearby users then share one upstream call.
+// Forecasts are kept per ~1 km area until the end of the current clock hour,
+// so Google is called at most once an hour for each area however often users
+// open the weather card. WEATHER_CACHE_SECONDS can shorten that window
+// (e.g. 600); set it to 0 to turn caching off.
+const defaultCacheSeconds = 3600
+
 func cacheTTL() time.Duration {
-	n, err := strconv.Atoi(os.Getenv("WEATHER_CACHE_SECONDS"))
+	v := os.Getenv("WEATHER_CACHE_SECONDS")
+	if v == "" {
+		return defaultCacheSeconds * time.Second
+	}
+	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
 		return 0
 	}
 	return time.Duration(n) * time.Second
+}
+
+// untilNextHour is how long a forecast fetched at now stays valid: until the
+// top of the next hour (when the hourly slots move on), capped at max.
+func untilNextHour(now time.Time, max time.Duration) time.Duration {
+	d := now.Truncate(time.Hour).Add(time.Hour).Sub(now)
+	if d > max {
+		d = max
+	}
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
 }
 
 // GetCurrent handles GET /api/v1/weather/current?lat=..&lng=..
@@ -46,7 +66,7 @@ func GetCurrent(client *Client, rdb *redis.Client) gin.HandlerFunc {
 			return
 		}
 		lat, lng = googleapi.Coarsen(lat, 2), googleapi.Coarsen(lng, 2)
-		cacheKey := fmt.Sprintf("weather:v2:%.2f:%.2f", lat, lng)
+		cacheKey := fmt.Sprintf("weather:v3:%.2f:%.2f", lat, lng)
 
 		if ttl > 0 && rdb != nil {
 			if raw, err := rdb.Get(c.Request.Context(), cacheKey).Bytes(); err == nil {
@@ -75,7 +95,7 @@ func GetCurrent(client *Client, rdb *redis.Client) gin.HandlerFunc {
 
 		if ttl > 0 && rdb != nil {
 			if raw, err := json.Marshal(report); err == nil {
-				rdb.Set(c.Request.Context(), cacheKey, raw, ttl)
+				rdb.Set(c.Request.Context(), cacheKey, raw, untilNextHour(time.Now(), ttl))
 			}
 		}
 		c.JSON(http.StatusOK, report)

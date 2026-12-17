@@ -6,6 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useFocusEffect, useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { useAuthStore } from '../../../src/store/authStore';
+import { useTripStore } from '../../../src/store/tripStore';
 import { Ionicons } from '@expo/vector-icons';
 import { API_BASE_URL } from '../../../src/config/api';
 import { updateProfile, deleteAccount } from '../../../src/api';
@@ -226,6 +227,8 @@ export default function AccountScreen() {
     try {
       await deleteAccount(deletePassword);
       setDeleteModal(false);
+      const uid = storeUser?.user?.id || storeUser?.id;
+      if (uid) await useTripStore.getState().forgetUser(String(uid));
       await clearAuth();
       Alert.alert('Account deleted', 'Your account and personal data have been deleted.');
       router.replace('/(auth)/login');

@@ -91,7 +91,7 @@ GOOGLE_ROUTES_API_KEY=    # key restricted to Routes API
 GOOGLE_PLACES_API_KEY=    # key restricted to Places API (New); falls back to the routes key
 GOOGLE_MAPS_SERVER_KEY=   # optional shared fallback for any of the above
 TRAFFIC_REGION_CODES=gh   # optional: limit destination search to these countries
-WEATHER_CACHE_SECONDS=0   # optional: Redis cache per ~1 km cell; only if Google's terms allow
+# WEATHER_CACHE_SECONDS=3600  # optional: forecasts are cached per ~1 km area until the end of the clock hour (default); lower it to shorten, 0 = no cache
 ```
 A feature with no key answers `503 {"code":"not_configured"}` and the app hides it gracefully.
 Coordinates are rounded to ~1 km for weather, never logged, and no route history is stored.

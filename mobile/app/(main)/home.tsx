@@ -6,6 +6,7 @@ import { useRouter } from 'expo-router';
 import { useAuthStore } from '../../src/store/authStore';
 import { Ionicons } from '@expo/vector-icons';
 import { API_BASE_URL } from '../../src/config/api';
+import { WeatherCard } from '../../src/components/WeatherUpdates';
 
 const APPS = [
   {
@@ -140,28 +141,8 @@ export default function HomeScreen() {
           </View>
         </View>
 
-        {/* Balance card */}
-        <View style={styles.balanceCard}>
-          <Text style={styles.balanceLabel}>SokoAccount</Text>
-          <Text style={styles.balanceVal}>GH₵ 0.00</Text>
-
-          <View style={styles.balanceDivider} />
-
-          <View style={styles.quickActions}>
-            {[
-              { icon: 'arrow-up-outline', label: 'Send' },
-              { icon: 'arrow-down-outline', label: 'Receive' },
-              { icon: 'scan-outline', label: 'Scan' },
-            ].map((q) => (
-              <View key={q.label} style={styles.quickBtn}>
-                <View style={styles.quickIcon}>
-                  <Ionicons name={q.icon as any} size={18} color="#FF8000" />
-                </View>
-                <Text style={styles.quickLabel} numberOfLines={1}>{q.label}</Text>
-              </View>
-            ))}
-          </View>
-        </View>
+        {/* Weather — summary here, full details when tapped */}
+        <WeatherCard />
 
         {/* Identity verification prompt — apps stay browsable, but ordering,
             deliveries and bookings need a verified identity. */}
@@ -305,20 +286,12 @@ const styles = StyleSheet.create({
   logoutIconButton: { padding: 8, backgroundColor: 'white', borderRadius: 12 },
   logoutText: { color: '#FF8000', fontSize: 13, fontWeight: '700' },
   avatarText: { color: '#FF8000', fontWeight: '600', fontSize: 15 },
-  balanceCard: { marginHorizontal: 16, marginTop: -20, backgroundColor: 'white', borderRadius: 16, paddingHorizontal: 16, paddingVertical: 12, elevation: 4, shadowColor: 'black', shadowOpacity: 0.08, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
-  balanceLabel: { fontSize: 12, color: '#888', fontWeight: '600', marginBottom: 2 },
-  balanceVal: { fontSize: 22, fontWeight: '800', color: 'black' },
-  balanceDivider: { height: 1, backgroundColor: '#F0F0F0', marginTop: 10, marginBottom: 10 },
   driverBanner: { marginHorizontal: 16, marginTop: 16, backgroundColor: 'white', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#FF8000' },
   kycBanner: { marginHorizontal: 16, marginTop: 16, backgroundColor: '#FFF4E8', borderRadius: 16, padding: 16, flexDirection: 'row', alignItems: 'center' },
   driverBannerContent: { flexDirection: 'row', alignItems: 'center' },
   driverBannerIcon: { width: 44, height: 44, borderRadius: 12, backgroundColor: 'white', alignItems: 'center', justifyContent: 'center' },
   driverBannerTitle: { fontSize: 16, fontWeight: '700', color: 'black' },
   driverBannerSub: { fontSize: 12, color: 'black', opacity: 0.7, marginTop: 2 },
-  quickActions: { flexDirection: 'row', justifyContent: 'space-between' },
-  quickBtn: { flex: 1, alignItems: 'center', gap: 4 },
-  quickIcon: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#FFF4E8', alignItems: 'center', justifyContent: 'center' },
-  quickLabel: { fontSize: 11, fontWeight: '600', color: '#333' },
   sectionTitle: { fontSize: 15, fontWeight: '600', color: 'black', paddingHorizontal: 16, marginTop: 20, marginBottom: 14 },
   appsGrid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 8 },
   appItem: { width: '33.33%', alignItems: 'center', marginBottom: 22, paddingHorizontal: 6 },

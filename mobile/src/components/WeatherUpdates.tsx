@@ -1,63 +1,17 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect } from 'react';
 import { ActivityIndicator, AppState, Image, Linking, Modal, Pressable, ScrollView, StyleSheet, TouchableOpacity, View } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as Location from 'expo-location';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import { usePathname } from 'expo-router';
+import { useFocusEffect } from 'expo-router';
 import { Text } from './Text';
 import { useAuthStore } from '../store/authStore';
-import { useOrderAssignmentStore } from '../store/orderAssignmentStore';
-import { weatherApi } from '../api/geo';
-import type { RainOutlook, WeatherPhenomenon, WeatherPhenomenonType, WeatherReport } from '../types/geo';
+import { useWeatherStore } from '../store/weatherStore';
+import type { RainOutlook, WeatherPhenomenon, WeatherPhenomenonType } from '../types/geo';
 
-// Foreground-only weather popup, shown at most once an hour while the app is
-// open. No background task, no stored coordinates: the phone asks for
-// its location only when a popup is due, and the server rounds it to ~1 km.
-//
-// Cadence (see SokoApp_Weather_and_SokoTraffic_Implementation_Plan.pdf §3.4):
-//  - On foreground: if 1 h has passed since the last popup for THIS account,
-//    fetch and show; otherwise arm a timer for the remaining time.
-//  - Timers are cleared in the background and re-checked on resume, so a
-//    boundary crossed while backgrounded shows one popup on return.
-//  - Never stacks over the driver order popup or payment/booking flows —
-//    it waits and re-checks a minute later.
-
-const INTERVAL_MS = 60 * 60 * 1000;
-const RETRY_BUSY_MS = 60 * 1000;          // a blocking screen/popup is open
-const RETRY_FAILED_MS = 15 * 60 * 1000;   // offline / provider error
-// Screens where an unprompted popup would interrupt money or a live task.
-const BLOCKED_PATHS = [/checkout/i, /^\/delivery\/?$/, /^\/kyc/, /^\/traffic/, /ApplyDriver/, /sokoindex\/booking/];
-
-const lastShownKey = (uid: string) => `weather:lastShown:${uid}`;
-const optOutKey = (uid: string) => `weather:optOut:${uid}`;
-
-type Phase = 'hidden' | 'ask' | 'blocked' | 'loading' | 'ready' | 'error';
-
-async function getCoords(): Promise<{ latitude: number; longitude: number } | null> {
-  try {
-    const pos = await Promise.race([
-      Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 12000)),
-    ]);
-    if (pos) return pos.coords;
-  } catch {}
-  try {
-    const last = await Location.getLastKnownPositionAsync();
-    return last?.coords ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function placeLabel(lat: number, lng: number): Promise<string> {
-  try {
-    const [p] = await Location.reverseGeocodeAsync({ latitude: lat, longitude: lng });
-    if (!p) return '';
-    return [p.district || p.city || p.subregion, p.region].filter(Boolean).join(', ');
-  } catch {
-    return '';
-  }
-}
+// Home-screen weather: a summary card (current weather, when rain is likely,
+// warnings) that opens a details popup when tapped. Users open it whenever
+// they like; there is no automatic popup. Location is read only when the card
+// loads or the user refreshes, and the server rounds it to ~1 km and keeps
+// each area's forecast for the rest of the clock hour.
 
 function timeLabel(iso?: string) {
   if (!iso) return '';
@@ -105,196 +59,184 @@ function phenomenonWhen(p: WeatherPhenomenon) {
   return `From ${hourLabel(p.time)}`;
 }
 
-export default function WeatherUpdates() {
+function useAuthIds() {
   const { tokens, user } = useAuthStore() as any;
-  const token: string | undefined = tokens?.access;
-  const userId: string | undefined = user?.user?.id || user?.id;
-  const pendingAssignment = useOrderAssignmentStore((s) => s.pendingAssignment);
-  const pathname = usePathname();
+  return { token: tokens?.access as string | undefined, uid: (user?.user?.id || user?.id) as string | undefined };
+}
 
-  const [phase, setPhase] = useState<Phase>('hidden');
-  const [report, setReport] = useState<WeatherReport | null>(null);
-  const [place, setPlace] = useState('');
-  const [errorText, setErrorText] = useState('');
+const nonRain = (ps?: WeatherPhenomenon[] | null) => (ps ?? []).filter((p) => p.type !== 'RAIN' && PHENOMENA[p.type]);
 
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const running = useRef(false);
-  const disabled = useRef(false); // server says feature is off — stop until relaunch
-  // Latest values for the timer/AppState callbacks.
-  const live = useRef({ token, userId, pendingAssignment, pathname, phase });
-  live.current = { token, userId, pendingAssignment, pathname, phase };
+export function WeatherCard() {
+  const { token, uid } = useAuthIds();
+  const { status, report, place, refreshing, errorText, load, allow, openDetails } = useWeatherStore();
 
-  const clearTimer = () => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = null;
-  };
+  // Load when the home screen is shown, and again on return to the app.
+  useFocusEffect(
+    useCallback(() => {
+      load(token, uid);
+      const sub = AppState.addEventListener('change', (st) => { if (st === 'active') load(token, uid); });
+      return () => sub.remove();
+    }, [token, uid, load]),
+  );
 
-  const fetchAndShow = useCallback(async (interactive: boolean) => {
-    const { token: t, userId: uid } = live.current;
-    if (!t || !uid) return false;
-    if (interactive) setPhase('loading');
-    const coords = await getCoords();
-    if (!coords) {
-      if (interactive) {
-        setErrorText("We couldn't find your location. Check that location is on and try again.");
-        setPhase('error');
-      }
-      return false;
+  if (status === 'off') return null;
+
+  const onPress = () => {
+    if (status === 'ask') return allow(token, uid);
+    if (status === 'blocked') return Linking.openSettings();
+    if (status === 'error') return load(token, uid, { force: true });
+    if (status === 'ready') {
+      openDetails();
+      load(token, uid); // refreshes quietly if the report is old
     }
-    try {
-      const [data, label] = await Promise.all([
-        weatherApi.current(t, coords.latitude, coords.longitude),
-        placeLabel(coords.latitude, coords.longitude),
-      ]);
-      // Signed out or switched account while loading — drop the result.
-      if (live.current.userId !== uid) return false;
-      setReport(data);
-      setPlace(label);
-      setPhase('ready');
-      await AsyncStorage.setItem(lastShownKey(uid), String(Date.now()));
-      return true;
-    } catch (e: any) {
-      const code = e?.response?.data?.code;
-      if (code === 'not_configured' || code === 'no_coverage') disabled.current = true;
-      if (interactive) {
-        setErrorText(e?.response?.data?.error || "We couldn't load the weather. Please try again.");
-        setPhase('error');
-      }
-      return false;
-    }
-  }, []);
-
-  const schedule = (ms: number) => {
-    clearTimer();
-    timer.current = setTimeout(() => { check(); }, Math.max(1000, ms));
   };
 
-  const check = useCallback(async () => {
-    const { token: t, userId: uid, pendingAssignment: pa, pathname: path, phase: ph } = live.current;
-    if (!t || !uid || disabled.current || running.current || ph !== 'hidden') return;
-    if (AppState.currentState !== 'active') return;
-    running.current = true;
-    try {
-      if ((await AsyncStorage.getItem(optOutKey(uid))) === '1') return;
-
-      const last = Number((await AsyncStorage.getItem(lastShownKey(uid))) || 0);
-      const due = last + INTERVAL_MS - Date.now();
-      if (due > 0) {
-        schedule(due);
-        return;
-      }
-      if (pa || BLOCKED_PATHS.some((re) => re.test(path || ''))) {
-        schedule(RETRY_BUSY_MS);
-        return;
-      }
-
-      const perm = await Location.getForegroundPermissionsAsync();
-      if (perm.status !== 'granted') {
-        // Explain first; the system prompt only appears if they tap Allow.
-        setPhase(perm.canAskAgain ? 'ask' : 'blocked');
-        return;
-      }
-      const ok = await fetchAndShow(false);
-      if (!ok && !disabled.current) schedule(RETRY_FAILED_MS);
-    } finally {
-      running.current = false;
-    }
-  }, [fetchAndShow]);
-
-  // Foreground/background handling.
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') check();
-      else clearTimer();
-    });
-    return () => { sub.remove(); clearTimer(); };
-  }, [check]);
-
-  // First run, and whenever the signed-in account changes.
-  useEffect(() => {
-    clearTimer();
-    setPhase('hidden');
-    setReport(null);
-    disabled.current = false;
-    if (!token || !userId) return;
-    const t = setTimeout(check, 4000); // let the home screen settle first
-    return () => clearTimeout(t);
-  }, [token, userId, check]);
-
-  // Snooze for an hour whenever the popup is closed, whatever state it was in.
-  const dismiss = async () => {
-    setPhase('hidden');
-    const uid = live.current.userId;
-    if (uid) await AsyncStorage.setItem(lastShownKey(uid), String(Date.now()));
-    schedule(INTERVAL_MS);
-  };
-
-  const turnOff = async () => {
-    const uid = live.current.userId;
-    if (uid) await AsyncStorage.setItem(optOutKey(uid), '1');
-    clearTimer();
-    setPhase('hidden');
-  };
-
-  const allow = async () => {
-    const res = await Location.requestForegroundPermissionsAsync();
-    if (res.status === 'granted') fetchAndShow(true);
-    else setPhase(res.canAskAgain ? 'ask' : 'blocked');
-  };
-
-  if (phase === 'hidden') return null;
+  let body: React.ReactNode;
+  if (status === 'ready' && report) {
+    const rh = rainHeadline(report.rain);
+    const rainy = !!report.rain;
+    const warnings = nonRain(report.phenomena);
+    body = (
+      <>
+        <View style={card.topRow}>
+          {report.icon_url ? (
+            <Image source={{ uri: report.icon_url }} style={card.icon} />
+          ) : (
+            <Ionicons name="partly-sunny-outline" size={40} color="#FF8000" />
+          )}
+          <View style={{ flex: 1, marginLeft: 10 }}>
+            <View style={card.tempRow}>
+              <Text style={card.temp}>{Math.round(report.temp_c)}°C</Text>
+              <Text style={card.condition} numberOfLines={1}>{report.condition || ''}</Text>
+            </View>
+            <View style={card.placeRow}>
+              <Ionicons name="location-outline" size={12} color="#888" />
+              <Text style={card.place} numberOfLines={1}>{place || 'Your area'}</Text>
+              {refreshing ? <ActivityIndicator size="small" color="#FF8000" style={{ marginLeft: 6, transform: [{ scale: 0.7 }] }} /> : null}
+            </View>
+          </View>
+          <View style={card.more}>
+            <Text style={card.moreText}>Details</Text>
+            <Ionicons name="chevron-forward" size={16} color="#FF8000" />
+          </View>
+        </View>
+        <View style={card.divider} />
+        <View style={card.rainRow}>
+          <MaterialCommunityIcons
+            name={(rainy ? 'weather-pouring' : 'weather-sunny') as any}
+            size={18}
+            color={rainy ? '#1d4ed8' : '#15803d'}
+          />
+          <Text style={[card.rainText, { color: rainy ? '#1e3a8a' : '#166534' }]} numberOfLines={1}>
+            {rh.title}
+            <Text style={card.rainSub}>{rainy && report.rain ? `  ·  ${report.rain.chance}%` : ''}</Text>
+          </Text>
+        </View>
+        {warnings.length > 0 && (
+          <View style={card.chips}>
+            {warnings.map((p) => {
+              const look = PHENOMENA[p.type];
+              return (
+                <View key={p.type} style={[card.chip, { backgroundColor: look.bg }]}>
+                  <MaterialCommunityIcons name={look.icon as any} size={13} color={look.color} />
+                  <Text style={[card.chipText, { color: look.color }]} numberOfLines={1}>
+                    {p.label} · {phenomenonWhen(p)}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </>
+    );
+  } else if (status === 'ask' || status === 'blocked') {
+    body = (
+      <View style={card.topRow}>
+        <View style={card.bubble}><Ionicons name="partly-sunny-outline" size={24} color="#FF8000" /></View>
+        <View style={{ flex: 1, marginLeft: 10 }}>
+          <Text style={card.title}>Weather where you are</Text>
+          <Text style={card.sub}>
+            {status === 'ask'
+              ? 'Tap to allow location and see rain and weather warnings for your area.'
+              : 'Location is off for MySokoApp. Tap to open settings.'}
+          </Text>
+        </View>
+        <Ionicons name="chevron-forward" size={18} color="#FF8000" />
+      </View>
+    );
+  } else if (status === 'error') {
+    body = (
+      <View style={card.topRow}>
+        <View style={card.bubble}><Ionicons name="cloud-offline-outline" size={24} color="#FF8000" /></View>
+        <View style={{ flex: 1, marginLeft: 10 }}>
+          <Text style={card.title}>Weather unavailable</Text>
+          <Text style={card.sub} numberOfLines={2}>{errorText} Tap to try again.</Text>
+        </View>
+        <Ionicons name="refresh" size={18} color="#FF8000" />
+      </View>
+    );
+  } else {
+    body = (
+      <View style={[card.topRow, { paddingVertical: 8 }]}>
+        <ActivityIndicator color="#FF8000" />
+        <Text style={[card.sub, { marginLeft: 10 }]}>Checking the weather…</Text>
+      </View>
+    );
+  }
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={dismiss} statusBarTranslucent>
-      <Pressable style={styles.backdrop} onPress={dismiss}>
+    <>
+      <TouchableOpacity
+        style={card.wrap}
+        onPress={onPress}
+        activeOpacity={0.85}
+        disabled={status === 'loading' || status === 'idle'}
+        accessibilityRole="button"
+        accessibilityLabel="Weather. Tap for details"
+      >
+        {body}
+      </TouchableOpacity>
+      <WeatherDetails />
+    </>
+  );
+}
+
+function WeatherDetails() {
+  const { token, uid } = useAuthIds();
+  const { detailsOpen, closeDetails, status, report, place, refreshing, errorText, load } = useWeatherStore();
+
+  // Close if the account changes underneath.
+  useEffect(() => { closeDetails(); }, [uid, closeDetails]);
+
+  if (!detailsOpen) return null;
+  const phase = status;
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={closeDetails} statusBarTranslucent>
+      <Pressable style={styles.backdrop} onPress={closeDetails}>
         <Pressable style={styles.card} onPress={() => {}}>
-          <TouchableOpacity style={styles.close} onPress={dismiss} hitSlop={10} accessibilityLabel="Close weather">
+          <TouchableOpacity style={styles.close} onPress={closeDetails} hitSlop={10} accessibilityLabel="Close weather">
             <Ionicons name="close" size={20} color="#555" />
           </TouchableOpacity>
 
-          {(phase === 'ask' || phase === 'blocked') && (
-            <>
-              <View style={styles.iconBubble}>
-                <Ionicons name="partly-sunny-outline" size={30} color="#FF8000" />
-              </View>
-              <Text style={styles.title}>Weather where you are</Text>
-              <Text style={styles.body}>
-                MySokoApp can show you a short weather update every hour while the app is open, with a warning
-                before rain, thunderstorms, squalls, fog, mist or haze. We use your
-                location only to look up the weather at that moment — it isn't stored or tracked.
-              </Text>
-              {phase === 'ask' ? (
-                <TouchableOpacity style={styles.primary} onPress={allow}>
-                  <Text style={styles.primaryText}>Allow location</Text>
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity style={styles.primary} onPress={() => Linking.openSettings()}>
-                  <Text style={styles.primaryText}>Open settings</Text>
-                </TouchableOpacity>
-              )}
-              <TouchableOpacity onPress={dismiss}><Text style={styles.link}>Not now</Text></TouchableOpacity>
-              <TouchableOpacity onPress={turnOff}><Text style={styles.subtleLink}>Don't show weather updates</Text></TouchableOpacity>
-            </>
-          )}
-
-          {phase === 'loading' && (
+          {(phase === 'loading' || phase === 'idle') && (
             <View style={styles.center}>
               <ActivityIndicator color="#FF8000" size="large" />
               <Text style={styles.body}>Checking the weather…</Text>
             </View>
           )}
 
-          {phase === 'error' && (
+          {phase !== 'ready' && phase !== 'loading' && phase !== 'idle' && (
             <>
               <View style={styles.iconBubble}>
                 <Ionicons name="cloud-offline-outline" size={30} color="#FF8000" />
               </View>
               <Text style={styles.title}>Weather unavailable</Text>
-              <Text style={styles.body}>{errorText}</Text>
-              <TouchableOpacity style={styles.primary} onPress={() => fetchAndShow(true)}>
+              <Text style={styles.body}>{errorText || "We couldn't load the weather. Please try again."}</Text>
+              <TouchableOpacity style={styles.primary} onPress={() => load(token, uid, { force: true })}>
                 <Text style={styles.primaryText}>Try again</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={dismiss}><Text style={styles.link}>Close</Text></TouchableOpacity>
+              <TouchableOpacity onPress={closeDetails}><Text style={styles.link}>Close</Text></TouchableOpacity>
             </>
           )}
 
@@ -382,10 +324,17 @@ export default function WeatherUpdates() {
               <Text style={styles.updated}>
                 Updated {timeLabel(report.time) || 'just now'} · {report.source}
               </Text>
-              <TouchableOpacity style={styles.primary} onPress={dismiss}>
-                <Text style={styles.primaryText}>Got it</Text>
+              <TouchableOpacity style={styles.primary} onPress={closeDetails}>
+                <Text style={styles.primaryText}>Close</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={turnOff}><Text style={styles.subtleLink}>Don't show weather updates</Text></TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => load(token, uid, { force: true })}
+                disabled={refreshing}
+                style={styles.refreshBtn}
+              >
+                {refreshing ? <ActivityIndicator size="small" color="#FF8000" /> : <Ionicons name="refresh" size={14} color="#FF8000" />}
+                <Text style={styles.refreshText}>{refreshing ? 'Updating…' : 'Update now'}</Text>
+              </TouchableOpacity>
             </ScrollView>
           )}
         </Pressable>
@@ -444,4 +393,31 @@ const styles = StyleSheet.create({
   hourRain: { fontSize: 10.5, color: '#9ca3af' },
   hourRainWet: { color: '#1d4ed8', fontWeight: '700' },
   updated: { fontSize: 11, color: '#999', textAlign: 'center', marginTop: 14 },
+  refreshBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 10 },
+  refreshText: { color: '#FF8000', fontSize: 13, fontWeight: '600' },
 });
+
+const card = StyleSheet.create({
+  wrap: { marginHorizontal: 16, marginTop: -20, backgroundColor: 'white', borderRadius: 16, paddingHorizontal: 14, paddingVertical: 12, elevation: 4, shadowColor: 'black', shadowOpacity: 0.08, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
+  topRow: { flexDirection: 'row', alignItems: 'center' },
+  icon: { width: 46, height: 46 },
+  bubble: { width: 42, height: 42, borderRadius: 21, backgroundColor: '#FFF4E8', alignItems: 'center', justifyContent: 'center' },
+  tempRow: { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
+  temp: { fontSize: 22, fontWeight: '800', color: '#111' },
+  condition: { fontSize: 13, fontWeight: '600', color: '#333', flexShrink: 1 },
+  placeRow: { flexDirection: 'row', alignItems: 'center', gap: 3, marginTop: 1 },
+  place: { fontSize: 12, color: '#888', flexShrink: 1 },
+  more: { flexDirection: 'row', alignItems: 'center', marginLeft: 6 },
+  moreText: { color: '#FF8000', fontSize: 12, fontWeight: '700' },
+  divider: { height: 1, backgroundColor: '#F0F0F0', marginVertical: 10 },
+  rainRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  rainText: { fontSize: 13, fontWeight: '700', flex: 1 },
+  rainSub: { fontSize: 12, fontWeight: '600', color: '#555' },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
+  chip: { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 4 },
+  chipText: { fontSize: 11.5, fontWeight: '700' },
+  title: { fontSize: 15, fontWeight: '700', color: '#111' },
+  sub: { fontSize: 12, color: '#666', marginTop: 2, lineHeight: 17 },
+});
+
+export default WeatherCard;

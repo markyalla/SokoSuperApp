@@ -62,6 +62,8 @@ interface TripState {
   setTripStatus: (id: string, status: TripStatus) => void;
   removeTrip: (id: string) => void;
   clearHistory: () => void;
+  // Wipe this account's saved trips from the phone (used on account deletion).
+  forgetUser: (uid: string) => Promise<void>;
   // Load a saved trip back into the planner.
   loadTrip: (trip: TripRecord, originOverride?: Endpoint | null) => void;
 }
@@ -162,6 +164,13 @@ export const useTripStore = create<TripState>((set, get) => {
     clearHistory: () => {
       putHistory([]);
       set({ tripId: null });
+    },
+
+    forgetUser: async (uid) => {
+      await AsyncStorage.removeItem(historyKey(uid)).catch(() => {});
+      if (get().userId === uid) {
+        set({ userId: null, history: [], origin: null, destination: null, routes: [], selectedId: null, tripId: null });
+      }
     },
 
     loadTrip: (trip, originOverride) =>

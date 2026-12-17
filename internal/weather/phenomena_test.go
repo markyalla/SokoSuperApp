@@ -3,6 +3,7 @@ package weather
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestDetect(t *testing.T) {
@@ -75,5 +76,24 @@ func TestSummarizeNoRain(t *testing.T) {
 	summarize(r, conditions{Type: "CLEAR"})
 	if r.Rain != nil || len(r.Phenomena) != 0 {
 		t.Fatalf("got %+v %+v", r.Phenomena, r.Rain)
+	}
+}
+
+func TestUntilNextHour(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		now  time.Time
+		max  time.Duration
+		want time.Duration
+	}{
+		{base, time.Hour, time.Hour},
+		{base.Add(45 * time.Minute), time.Hour, 15 * time.Minute},
+		{base.Add(10 * time.Minute), 10 * time.Minute, 10 * time.Minute},
+		{base.Add(time.Hour - 300*time.Millisecond), time.Hour, time.Second},
+	}
+	for _, c := range cases {
+		if got := untilNextHour(c.now, c.max); got != c.want {
+			t.Errorf("untilNextHour(%s, %s) = %s, want %s", c.now.Format("15:04:05.000"), c.max, got, c.want)
+		}
 	}
 }
