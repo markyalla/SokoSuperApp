@@ -109,7 +109,7 @@ export default function MyBookingsScreen() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: '#fff' }} edges={['left', 'right']}>
-      <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+      <StatusBar barStyle="light-content" />
       <View style={[styles.header, { paddingTop: insets.top + 14 }]}>
         <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
           <Ionicons name="arrow-back" size={22} color="#fff" />
@@ -147,7 +147,7 @@ export default function MyBookingsScreen() {
                 </View>
                 {paying ? <ActivityIndicator color="#FF8000" /> : <Ionicons name="chevron-forward" size={20} color="#FF8000" />}
               </TouchableOpacity>
-            ) : null
+            ) : undefined
           }
           renderItem={({ item }) => (
             <BookingCard

@@ -30,7 +30,7 @@ export function ScreenShell({
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: hideHeader ? backgroundColor : '#FF8000' }]}>
-      <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+      <StatusBar barStyle="light-content" />
       {!hideHeader ? (
         <View style={styles.header}>
           <TouchableOpacity

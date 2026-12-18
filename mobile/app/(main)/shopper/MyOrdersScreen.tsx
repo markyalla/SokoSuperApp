@@ -347,7 +347,7 @@ export default function MyOrdersScreen() {
 
   return (
     <SafeAreaView style={styles.container} edges={['left', 'right']}>
-      <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+      <StatusBar barStyle="light-content" />
       <View style={[styles.header, { paddingTop: insets.top }]}>
         <TouchableOpacity onPress={() => router.replace('/home')} style={styles.backIconButton}>
           <Ionicons name="arrow-back" size={22} color="#fff" />

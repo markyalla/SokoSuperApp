@@ -41,7 +41,7 @@ export default function ForgotPasswordScreen() {
     <SafeAreaView style={styles.safe} edges={['left', 'right']}>
     <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+      <StatusBar barStyle="light-content" />
 
       <View style={[styles.topSection, { paddingTop: insets.top + 16 }]}>
         <TouchableOpacity style={styles.backBtn} onPress={() => router.back()}>

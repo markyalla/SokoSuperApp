@@ -420,7 +420,7 @@ function TrackOrderView({ orderId, showMap }: { orderId: string; showMap: boolea
   return (
     <SafeAreaView style={styles.container} edges={['left', 'right']}>
 
-      <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+      <StatusBar barStyle="light-content" />
       <View style={[styles.header, { paddingTop: insets.top }]}>
         <TouchableOpacity onPress={handleClose} style={styles.backBtn}>
           <Ionicons name="arrow-back" size={20} color="#fff" />

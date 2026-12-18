@@ -267,7 +267,7 @@ export default function TrafficMapScreen() {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="dark-content" translucent backgroundColor="transparent" />
+      <StatusBar barStyle="dark-content" />
       {googleRouteMapAvailable ? (
         <MapView
           ref={mapRef}

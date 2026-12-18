@@ -254,7 +254,7 @@ export default function AccountScreen() {
   return (
     <SafeAreaView style={styles.safe} edges={['left', 'right']}>
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+      <StatusBar barStyle="light-content" />
 
       {/* ── Header ────────────────────────────────────────────────────────── */}
       <View style={[styles.header, { paddingTop: insets.top + 14 }]}>

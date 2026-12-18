@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { View, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, StatusBar, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, StatusBar, KeyboardAvoidingView, Platform, type TextInputInstance } from 'react-native';
 import { Text } from '../../src/components/Text';
 import { TextInput } from '../../src/components/TextInput';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -24,7 +24,7 @@ export default function VerifyOTPScreen() {
   const [digits, setDigits]   = useState<string[]>(Array(OTP_LENGTH).fill(''));
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
-  const inputs = useRef<Array<React.ElementRef<typeof TextInput> | null>>([]);
+  const inputs = useRef<Array<TextInputInstance | null>>([]);
 
   const handleChange = (text: string, index: number) => {
     const digit = text.replace(/[^0-9]/g, '').slice(-1);
@@ -125,7 +125,7 @@ export default function VerifyOTPScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <View style={styles.container}>
-        <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+        <StatusBar barStyle="light-content" />
 
         <View style={[styles.topSection, { paddingTop: insets.top + 16 }]}>
           <TouchableOpacity

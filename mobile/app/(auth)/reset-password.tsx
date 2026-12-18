@@ -67,7 +67,7 @@ export default function ResetPasswordScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <ScrollView style={styles.container} contentContainerStyle={{ flexGrow: 1 }} keyboardShouldPersistTaps="handled">
-        <StatusBar barStyle="light-content" backgroundColor="#FF8000" />
+        <StatusBar barStyle="light-content" />
 
         <View style={[styles.topSection, { paddingTop: insets.top + 24 }]}>
           <View style={styles.logoBox}>
